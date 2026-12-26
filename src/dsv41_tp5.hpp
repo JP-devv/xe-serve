@@ -19,11 +19,14 @@ struct Tp5Options {
     bool timed = false;         // record launch timestamps (tests)
     bool timed_prefill = false;
     bool dspark = true;
+    bool embed_vram = true;     // token embeddings on the cards when they fit
 };
 
 class DeepseekV41Tp5 {
 public:
     static constexpr int kCards = 5, kRows = 8, kVocab = 129280, kVocabSlice = kVocab / kCards, kH = 5120;
+    // Environment of the compute driver: takes effect only before the process first calls zeInit.
+    static void before_driver();
     DeepseekV41Tp5(const std::string& model_dir, const Tp5Options& opt);
     ~DeepseekV41Tp5();
     DeepseekV41Tp5(const DeepseekV41Tp5&) = delete;

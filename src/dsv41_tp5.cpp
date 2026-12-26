@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <climits>
 #include <thread>
 
 namespace xe2 {
@@ -30,6 +31,7 @@ constexpr int H = 5120, HC = 4, I = 2304, E = 384, TOPK = 6, NC = 5, SM = 8, NL 
 constexpr int QL = 1280, OL = 1024, HD = 512, WIN_RING = 256;
 constexpr float kNormEps = 1e-20f, kHcEps = 1e-6f;
 constexpr int kSinkhorn = 20;
+constexpr size_t kVramSpare = (size_t)48 << 20;      // left free on a card: the recorded launches take 20 MiB later
 
 // Device structures (kernels/dsv41_tp5.cl)
 struct Exp { uint64_t w13, w2, vec; uint16_t b13, b2, nt, t0; };
@@ -38,7 +40,7 @@ struct Job {
     uint64_t w = 0, suh = 0, svh = 0, in = 0, out = 0, x2 = 0, cs = 0, nw = 0;
     int bits = 0, kb = 0, in_mode = 0, post = 0, P = 1, in_stride = 0, part_stride = 0, out_stride = 0, part_out = 0, tile_words = 0, pad[2] = {0, 0};
 };
-struct Step { int pos0, S, pad[14]; float csm[SM][64], csc[SM][64], csl[SM][64]; };
+struct Step { int pos0, S, tok[SM], pad[6]; float csm[SM][64], csc[SM][64], csl[SM][64]; };
 
 bool kv_src(int l) { return l == 2 || l == 8 || l == 14 || l == 20; }
 bool idx_src(int l) { return kv_src(l) || l == 24 || l == 28 || l == 32 || l == 36; }
@@ -115,7 +117,14 @@ struct DeepseekV41Tp5::Impl {
     DsEngramHash hash;
     std::unique_ptr<DsEngramStore> store;      // opens and checks the tables
     std::unique_ptr<tp5::EngramReader> engram;
-    const uint8_t* embed = nullptr;
+    const uint8_t* embed = nullptr;           // the mapped file's embedding table: read only when the cards had no room for it
+    // Embedding table on the cards: columns 128 [emb0[c], emb0[c + 1]) of every token on card c; rows meet in the boxes.
+    // DSpark's Markov embedding: a quarter of the tokens on each of cards 0..3.
+    bool emb_vram = false;
+    std::array<int, NC + 1> emb0{};
+    std::array<void*, NC> etab{}, ebox{}, mtab{}, mrow{};
+    int* hprev = nullptr;
+    std::vector<double> conf_tok;             // the token's part of DSpark's confidence logit
     Step* hst = nullptr;
     uint16_t* hemb = nullptr;
     uint8_t *hcod[2] = {}, *hsca[2] = {};
@@ -596,6 +605,18 @@ struct DeepseekV41Tp5::Impl {
     void pre_plan(int n);
     void pre_run(int set, int c, int end);
     bool prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort);
+    void emb_send(Rec& r, int c, const void* tok, int rows, const std::array<void*, NC>& box) {
+        const int n = emb0[c + 1] - emb0[c];
+        r.run("tp5_emb_send", (uint32_t)(rows * n + 7) / 8, 1, 1, etab[c], tok, rows, emb0[c], n, box[0], box[1], box[2], box[3], box[4]);
+    }
+    // a step's data and embeddings, from the host's copy of its rows or from the cards
+    void begin(Rec& r, int c, Step* hs, uint16_t* he, int S) {
+        auto& b = B[c];
+        if (!emb_vram) return r.run("tp5_begin", 5u * (uint32_t)S, 1, 1, hs, b.st, he, b.h, b.xa, b.x2, S);
+        emb_send(r, c, hs->tok, S, ebox);
+        r.run("tp5_emb_take", 5u * (uint32_t)S, 1, 1, hs, b.st, ebox[c], emb0[1], b.err, b.h, b.xa, b.x2, S);
+    }
+    void place_embeddings();
     void record(int S) {
         for (int c = 0; c < NC; ++c) {
             auto& b = B[c];
@@ -603,7 +624,7 @@ struct DeepseekV41Tp5::Impl {
             Rec& r = *rec[S][c];
             const uint32_t s = (uint32_t)S;
             Pass q = pass(S, c);
-            r.run("tp5_begin", 5 * s, 1, 1, hst, b.st, hemb, b.h, b.xa, b.x2, S);
+            begin(r, c, hst, hemb, S);
             r.barrier();
             for (int l = 0; l < opt.layers; ++l) layer(r, q, l, c);
             r.run("tp5_lin", (uint32_t)b.nhmap, 1, 1, b.hjobs, b.hmap, S, kNormEps);
@@ -621,7 +642,7 @@ struct DeepseekV41Tp5::Impl {
             draft[c] = std::make_unique<Rec>(*rt, c, opt.timed);
             Rec& r = *draft[c];
             Pass q = pass(BLOCK, c);
-            r.run("tp5_begin", 5 * BLOCK, 1, 1, hdst, b.st, hdemb, b.h, b.xa, b.x2, BLOCK);
+            begin(r, c, hdst, hdemb, BLOCK);
             r.barrier();
             for (int m = 0; m < NM; ++m) layer(r, q, NL + m, c);
             r.run("tp5_lin", (uint32_t)b.nhmap, 1, 1, b.hjobs, b.hmap2, BLOCK, kNormEps);
@@ -630,7 +651,13 @@ struct DeepseekV41Tp5::Impl {
             r.close();
             for (int i = 0; i < BLOCK; ++i) {
                 markov[i][c] = std::make_unique<Rec>(*rt, c);
-                markov[i][c]->run("tp5_markov", (VS + 255) / 256, 1, 1, b.lo, 4, (int)(SM * VS), VS, i, hmemb + i * MR, b.mw2, b.hmk);
+                Rec& k = *markov[i][c];
+                if (emb_vram) {
+                    if (c < 4) k.run("tp5_mk_send", 1, 1, 1, mtab[c], hprev, c * (V / 4), V / 4, ebox[0], ebox[1], ebox[2], ebox[3], ebox[4]);
+                    k.run("tp5_mk_take", 1, 1, 1, ebox[c], b.err, mrow[c]);
+                    k.barrier();
+                }
+                k.run("tp5_markov", (VS + 255) / 256, 1, 1, b.lo, 4, (int)(SM * VS), VS, i, emb_vram ? mrow[c] : (void*)(hmemb + i * MR), b.mw2, b.hmk);
                 markov[i][c]->barrier();
                 markov[i][c]->close();
             }
@@ -683,6 +710,19 @@ struct DeepseekV41Tp5::Impl {
                 std::memcpy(&conf_w[i], &u, 4);
             }
             B[0].cw = put_new(0, conf_w.data(), H * 4);
+            conf_tok.resize(V);
+            parallel(64, 16, [&](int, int i) {
+                for (int t = (int)((long)V * i / 64); t < (int)((long)V * (i + 1) / 64); ++t) {
+                    double z = 0;
+                    for (int j = 0; j < MR; ++j) {
+                        const uint32_t u = (uint32_t)((const uint16_t*)mk_embed)[(size_t)t * MR + j] << 16;
+                        float f;
+                        std::memcpy(&f, &u, 4);
+                        z += (double)f * conf_w[H + j];
+                    }
+                    conf_tok[t] = z;
+                }
+            });
             say("DSpark layers on the cards");
         }
         for (int c = 0; c < NC; ++c) {
@@ -709,13 +749,15 @@ struct DeepseekV41Tp5::Impl {
             b.hjobs = put_new(c, jobs.data(), jobs.size() * sizeof(Job));
         }
         for (auto p : stage) rt->free_host(p);
-        embed = want("embed.weight", "BF16").data;
         load_rope(dir);
         load_engram(dir);
-        for (int c = 0; c < NC; ++c) say("card " + std::to_string(c) + ": " + std::to_string(rt->cards[c].allocated / 1048576) + " MiB");
+        pre_alloc();
+        place_embeddings();
+        say(emb_vram ? "token embeddings on the cards, " + std::to_string(emb0[1]) + " / 40 of the columns on each of cards 0-3"
+                     : std::string("token embeddings stay in system memory: no room beside a context of ") + std::to_string(opt.max_seq_len) + " tokens");
+        for (int c = 0; c < NC; ++c) say("card " + std::to_string(c) + ": " + std::to_string(rt->cards[c].allocated >> 20) + " MiB, " + std::to_string(rt->vram_free(c) >> 20) + " MiB free");
         for (int s = 1; s <= SM; ++s) record(s);
         if (dspark) record_draft();
-        pre_alloc();
         say("ready");
     }
     void load_rope(const std::string& dir);
@@ -746,7 +788,8 @@ struct DeepseekV41Tp5::Impl {
         st_->pos0 = pos0, st_->S = n;
         for (int r = 0; r < n; ++r) {
             if (tok[r] < 0 || tok[r] >= V) throw std::runtime_error("tp5: token id out of range");
-            std::memcpy(emb + (size_t)r * H, embed + (size_t)tok[r] * H * 2, H * 2);
+            st_->tok[r] = tok[r];
+            if (!emb_vram) std::memcpy(emb + (size_t)r * H, embed + (size_t)tok[r] * H * 2, H * 2);
             const float p = (float)(pos0 + r), q = (float)std::max(pos0 + r - 1, 0);
             for (int i = 0; i < 32; ++i) {
                 st_->csm[r][2 * i] = std::cos(p * fm[i]), st_->csm[r][2 * i + 1] = std::sin(p * fm[i]);
@@ -804,6 +847,7 @@ DeepseekV41Tp5::DeepseekV41Tp5(const std::string& dir, const Tp5Options& opt) : 
     m_->load(dir);
 }
 DeepseekV41Tp5::~DeepseekV41Tp5() = default;
+void DeepseekV41Tp5::before_driver() { tp5::small_preemption_area(); }
 
 void DeepseekV41Tp5::step(const int32_t* tokens, int n, int pos0) {
     auto& m = *m_;
@@ -850,19 +894,11 @@ void DeepseekV41Tp5::draft_begin(int anchor, int pos_next) {
 }
 void DeepseekV41Tp5::draft_row(int i, int prev, float* conf) {
     auto& m = *m_;
-    const uint16_t* e = (const uint16_t*)m.mk_embed + (size_t)prev * MR;
-    std::memcpy(m.hmemb + i * MR, e, MR * 2);
+    if (prev < 0 || prev >= V) throw std::runtime_error("tp5: token id out of range");
+    if (m.emb_vram) *m.hprev = prev;
+    else std::memcpy(m.hmemb + i * MR, m.mk_embed + (size_t)prev * MR * 2, MR * 2);
     m.run(m.markov[i]);
-    if (conf) {
-        double z = m.hconf[i];
-        for (int j = 0; j < MR; ++j) {
-            const uint32_t u = (uint32_t)e[j] << 16;
-            float f;
-            std::memcpy(&f, &u, 4);
-            z += (double)f * m.conf_w[H + j];
-        }
-        *conf = (float)z;
-    }
+    if (conf) *conf = (float)(m.hconf[i] + m.conf_tok[prev]);
 }
 const float* DeepseekV41Tp5::draft_logits(int card) const { return m_->B[card].hmk; }
 const float* DeepseekV41Tp5::logits(int card, int row) const { return m_->B[card].hlog + (size_t)row * VS; }

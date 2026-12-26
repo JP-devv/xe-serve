@@ -5,6 +5,7 @@
 // recorded once and replayed, explicit barriers, optional per-launch timestamps.
 #pragma once
 #include <level_zero/ze_api.h>
+#include <level_zero/zes_api.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -20,8 +21,8 @@
 
 namespace tp5 {
 
-template <class T>
-T desc(ze_structure_type_t t) {      // a zeroed Level Zero structure of type t
+template <class T, class S>
+T desc(S t) {      // a zeroed Level Zero structure of type t
     T d{};
     d.stype = t;
     return d;
@@ -43,6 +44,14 @@ struct Card {
     uint64_t allocated = 0;
 };
 
+// Before the driver starts (the first zeInit of the process). The compute driver reserves 184 MiB a card to save threads in the
+// middle of a kernel, for the sake of other programs on the card. These cards run one program, kernels of a few milliseconds:
+// switching between two groups of threads is enough, and that takes 2 MiB.
+inline void small_preemption_area() {
+    setenv("NEOReadDebugKeys", "1", 0);
+    setenv("ForcePreemptionMode", "3", 0);
+}
+
 class Rt {
 public:
     ze_driver_handle_t drv = nullptr;
@@ -52,6 +61,7 @@ public:
     uint64_t ts_mask = ~0ull;
 
     explicit Rt(int want) {
+        small_preemption_area();
         zck(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
         uint32_t n = 1;
         zck(zeDriverGet(&n, &drv), "zeDriverGet");
@@ -128,6 +138,26 @@ public:
         }
     }
 
+    // Free memory of a card as the kernel driver counts it (0: unknown).
+    uint64_t vram_free(int c) const {
+        if (zesInit(0) != ZE_RESULT_SUCCESS) return 0;
+        uint32_t n = 1;
+        zes_driver_handle_t d;
+        if (zesDriverGet(&n, &d) != ZE_RESULT_SUCCESS || !n) return 0;
+        n = 0;
+        if (zesDeviceGet(d, &n, nullptr) != ZE_RESULT_SUCCESS) return 0;
+        std::vector<zes_device_handle_t> v(n);
+        if (zesDeviceGet(d, &n, v.data()) != ZE_RESULT_SUCCESS) return 0;
+        for (auto h : v) {
+            auto p = desc<zes_pci_properties_t>(ZES_STRUCTURE_TYPE_PCI_PROPERTIES);
+            if (zesDevicePciGetProperties(h, &p) != ZE_RESULT_SUCCESS || p.address.bus != cards[c].bus) continue;
+            uint32_t k = 1;
+            zes_mem_handle_t m;
+            auto s = desc<zes_mem_state_t>(ZES_STRUCTURE_TYPE_MEM_STATE);
+            if (zesDeviceEnumMemoryModules(h, &k, &m) == ZE_RESULT_SUCCESS && k && zesMemoryGetState(m, &s) == ZE_RESULT_SUCCESS) return s.free;
+        }
+        return 0;
+    }
     void* dev(int c, size_t bytes, size_t align = 4096) {
         auto d = desc<ze_device_mem_alloc_desc_t>(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC);
         auto rl = desc<ze_relaxed_allocation_limits_exp_desc_t>(ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC);

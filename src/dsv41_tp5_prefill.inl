@@ -19,7 +19,7 @@ struct DeepseekV41Tp5::Impl::Pre {
         void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *A2, *asum, *y, *act, *act2, *asa, *asa2, *asm2, *rs, *lists, *hdr, *cs, *tap;
         void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates, *wd, *fv;
         void *sumbox, *rowbox, *gatebox;
-        void *emb, *cod[2], *sca[2];      // the chunk's inputs, uploaded while the chunk before it runs
+        void *emb, *cod[2], *sca[2];      // the chunk's inputs, uploaded while the chunk before it runs (emb: only from host memory)
         ze_event_handle_t idle;           // the last chunk has read them
         std::unique_ptr<Rec> r;
     };
@@ -28,6 +28,7 @@ struct DeepseekV41Tp5::Impl::Pre {
         PreHdr* hdr;                      // [NL][kv rows, full rows]
         float* cs;                        // main [PR][64], compressed [1 + PR][64] (the first row belongs to pos0 - 1)
         uint16_t* emb;
+        int* tok;
         uint8_t *cod[2], *sca[2];
         int pos0 = 0, n = 0;
         std::atomic<int> ready{0};        // 1: embeddings, 2, 3: the rows of the first, second Engram layer
@@ -60,7 +61,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
     for (auto& s : p.hs) {
         s.hdr = (PreHdr*)rt->host(sizeof(PreHdr) * 2 * NL);
         s.cs = (float*)rt->host((2 * R + 1) * 64 * 4);
-        s.emb = (uint16_t*)rt->host(R * H * 2);
+        s.emb = (uint16_t*)rt->host(R * H * 2), s.tok = (int*)rt->host(R * 4);
         for (int i = 0; i < 2; ++i) s.cod[i] = (uint8_t*)rt->host(R * 24 * 256), s.sca[i] = (uint8_t*)rt->host(R * 24 * 8);
     }
     std::vector<float> one(R * 32, 0.0f);
@@ -87,7 +88,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         const size_t sb = (size_t)NC * 410 * 40 * 256, rb = R * 40 * 256, gb = (size_t)4 * R * 256;
         m.sumbox = rt->mailbox(c, sb), m.rowbox = rt->mailbox(c, rb), m.gatebox = rt->mailbox(c, gb);
         rt->fill(c, m.sumbox, 0xFFFFFFFFu, sb), rt->fill(c, m.rowbox, 0xFFFFFFFFu, rb), rt->fill(c, m.gatebox, 0xFFFFFFFFu, gb);
-        m.emb = d(R * H * 2), m.idle = rt->flag(c);
+        m.idle = rt->flag(c);
         for (int i = 0; i < 2; ++i) m.cod[i] = d(R * 24 * 256), m.sca[i] = d(R * 24 * 8);
         m.r = std::make_unique<Rec>(*rt, c, opt.timed_prefill, true);
         if (dspark) {
@@ -103,6 +104,39 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
     }
 }
 
+// The embedding table and DSpark's Markov embedding go to the cards when both fit beside everything else.
+void DeepseekV41Tp5::Impl::place_embeddings() {
+    embed = want("embed.weight", "BF16").data;
+    const size_t tile = (size_t)V * 256, mk = dspark ? (size_t)V / 4 * MR * 2 : 0;
+    auto room = [&](int c, size_t used) { return (long)rt->vram_free(c) - (long)kVramSpare - (long)used; };
+    const size_t box = (size_t)SM * 40 * 256, pbox = (size_t)Pre::PR * 40 * 256;      // of a step; of a chunk, on card 4
+    long few = LONG_MAX;
+    for (int c = 0; c < 4; ++c) few = std::min(few, room(c, mk + box));
+    const int n0 = (int)std::clamp<long>(few / (long)tile, 0, 8), n4 = 40 - 4 * n0;
+    emb_vram = opt.embed_vram && n0 > 0 && room(4, pbox + box) >= (long)(n4 * tile);
+    for (int c = 0; c <= NC; ++c) emb0[c] = c < NC ? c * n0 : 40;
+    if (!emb_vram) {
+        for (int c = 0; c < NC; ++c) pre->C[c].emb = rt->dev(c, (size_t)Pre::PR * H * 2);
+        return;
+    }
+    pre->C[4].emb = rt->mailbox(4, pbox);
+    rt->fill(4, pre->C[4].emb, 0xFFFFFFFFu, pbox);
+    for (int c = 0; c < NC; ++c) {
+        const size_t w = (size_t)(emb0[c + 1] - emb0[c]) * 256;
+        std::vector<uint8_t> t((size_t)V * w);
+        parallel(64, 16, [&](int, int i) {
+            for (size_t r = (size_t)V * i / 64; r < (size_t)V * (i + 1) / 64; ++r) std::memcpy(&t[r * w], embed + r * H * 2 + (size_t)emb0[c] * 256, w);
+        });
+        etab[c] = rt->dev(c, t.size());
+        rt->put(c, etab[c], t.data(), t.size());
+        ebox[c] = rt->mailbox(c, box);
+        rt->fill(c, ebox[c], 0xFFFFFFFFu, box);
+        if (!dspark) continue;
+        mrow[c] = zeros(c, MR * 2);
+        if (c < 4) mtab[c] = rt->dev(c, mk), rt->put(c, mtab[c], mk_embed + (size_t)c * mk, mk);
+    }
+    if (dspark) hprev = (int*)rt->host(64);
+}
 // Host half of a chunk: positions, embeddings, row ranges of every layer, Engram rows from the SSD. `idle` waits until the
 // cards' upload buffers are free.
 void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, bool first, const std::function<bool()>& idle) {
@@ -127,7 +161,8 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     parallel(16, 16, [&](int, int w) {
         for (int r = n * w / 16; r < n * (w + 1) / 16; ++r) {
             if (tok[r] < 0 || tok[r] >= V) throw std::runtime_error("tp5: token id out of range");
-            std::memcpy(s.emb + (size_t)r * H, embed + (size_t)tok[r] * H * 2, H * 2);
+            s.tok[r] = tok[r];
+            if (!emb_vram) std::memcpy(s.emb + (size_t)r * H, embed + (size_t)tok[r] * H * 2, H * 2);
             const float p = (float)(pos0 + r);
             for (int i = 0; i < 32; ++i) {
                 cm[r * 64 + 2 * i] = std::cos(p * fm[i]), cm[r * 64 + 2 * i + 1] = std::sin(p * fm[i]);
@@ -142,7 +177,7 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     auto each = [&](auto f) { for (int c = 0; c < NC; ++c) f(c, pre->C[c]); };
     // The first chunk starts with its embeddings: layer 0 runs while the first Engram rows are read. The others wait for their
     // rows before they ask for the upload buffers, which the chunk before them still uses.
-    auto embeddings = [&] { each([&](int c, auto& m) { rt->send(c, m.emb, s.emb, (size_t)n * H * 2); }); };
+    auto embeddings = [&] { if (!emb_vram) each([&](int c, auto& m) { rt->send(c, m.emb, s.emb, (size_t)n * H * 2); }); };
     if (first) {
         if (!idle()) return;
         embeddings();
@@ -286,7 +321,15 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     r.copy(m.hdr, s.hdr, sizeof(PreHdr) * 2 * NL);
     r.copy(m.cs, s.cs, (2 * (size_t)P::PR + 1) * 256);
     r.run("tp5p_fnv", 40, 1, 1, L[0][c].fna, fv(0));
-    r.run("tp5_begin", 5u * (uint32_t)n, 1, 1, hst, B[c].st, m.emb, m.h, m.xa, m.x2, n);
+    if (emb_vram) {
+        // The row boxes are free here: every card had taken its last rows when the threads of the chunk before were joined. Card 4 has
+        // a box of its own, for no partial of it holds back the first sum's rows.
+        const std::array<void*, NC> box{p.C[0].rowbox, p.C[1].rowbox, p.C[2].rowbox, p.C[3].rowbox, p.C[4].emb};
+        emb_send(r, c, s.tok, n, box);
+        r.run("tp5_emb_take", 5u * (uint32_t)n, 1, 1, hst, B[c].st, box[c], emb0[1], err, m.h, m.xa, m.x2, n);
+    } else {
+        r.run("tp5_begin", 5u * (uint32_t)n, 1, 1, hst, B[c].st, m.emb, m.h, m.xa, m.x2, n);
+    }
     r.barrier();
     void* pm = m.one;
     Src src;

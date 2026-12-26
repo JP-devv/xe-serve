@@ -139,7 +139,7 @@ inline float rope_lane(const float v, const int lane, const float c, const float
 // The step: positions and RoPE rows (cos, sin) of the rows, written by the host, copied to the card first.
 // ------------------------------------------------------------------------------------------------------------
 typedef struct {
-    int pos0, S, pad[14];
+    int pos0, S, tok[SMAX], pad[6];
     float csm[SMAX][64];      // main table at the row's position
     float csc[SMAX][64];      // compressed-attention table at the row's position
     float csl[SMAX][64];      // the same table at position - 1 (first token of a completed pair)
@@ -189,6 +189,21 @@ inline uint4 box_take(const ulong mine, const int par, const int src, const int 
     return v;
 }
 inline uint4 pack8(const ushort8 v) { return (uint4)(v.s0 | ((uint)v.s1 << 16), v.s2 | ((uint)v.s3 << 16), v.s4 | ((uint)v.s5 << 16), v.s6 | ((uint)v.s7 << 16)); }
+// messages of one sender a slot: rowbox[row][NCH][16] uint4
+inline global uint4* rowbox_at(const ulong b, const int row, const int ch) {
+    return (global uint4*)b + ((size_t)row * NCH + ch) * 16 + get_sub_group_local_id();
+}
+inline uint4 slot_take(global uint4* p, global int* err, const int who) {
+    uint4 v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
+    int n = 0;
+    while (sub_group_any(any(v == EMPTY))) {
+        __builtin_IB_lsc_fence_global_untyped(FS_TG, FT_NONE);
+        v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
+        if (++n > POLLS) { *err = 1 + who; v = 0u; break; }
+    }
+    __builtin_IB_lsc_store_global_uint4(p, 0, (uint4)(EMPTY), ST_UCUC);
+    return v;
+}
 inline float8 unpack_h(const uint4 w) { return convert_float8(as_half8(w)); }
 
 // residual update and next input: h' = post y + comb^T h, xa = pre . h'

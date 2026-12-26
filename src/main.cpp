@@ -12184,6 +12184,7 @@ static int run_main(int argc, char** original_argv) {
                                  std::to_string(xe2::kDsPrefillMaxChunk) + " and GLM-5.3/NemoChonk up to 32768");
     }
     const bool dsv41_tp5 = dsv41_type && tp_size == xe2::DeepseekV41Tp5::kCards;
+    if (dsv41_tp5) xe2::DeepseekV41Tp5::before_driver();
     if (dsv41_tp5 && (pp_set || pp_auto || ep_size > 1 || max_concurrent > 1 || !yoco_keep_arg.empty() || !yoco_mode_arg.empty() || engram_format_arg == "lm4"))
         throw std::runtime_error("deepseek_v41 --tp 5 keeps every weight on five cards: one request at a time, FP8 Engram tables, no --pp / --ep / --yoco-*");
     if (dsv41_type && ((tp_size > 1 && !dsv41_tp5) || moe_cache.enabled || max_concurrent > xe2::DeepseekV41Model::kMaxSlots ||

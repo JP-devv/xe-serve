@@ -466,6 +466,53 @@ kernel void tp5_begin(global const Step* hs, global Step* ds, global const ushor
     put_xa(xv, xa, x2, row, ch);
 }
 
+// The embedding table lives on the five cards, each with its columns of every token: cards 0..3 n0 chunks of 128, card 4 the rest.
+// A card sends its columns of the rows to all (grid ceil(rows * nc / 8)) and starts the four copies from what arrives, as
+// tp5_begin does (grid (5 * S)). Boxes: rowbox_at's layout, read empty again before their next use.
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5_emb_send(global const ushort* table, global const int* tok, const int rows, const int c0, const int nc, const ulong b0,
+                         const ulong b1, const ulong b2, const ulong b3, const ulong b4) {
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / nc, ch = t % nc;
+    if (row >= rows) return;
+    const ulong box[5] = {b0, b1, b2, b3, b4};
+    const uint4 v = pack8(intel_sub_group_block_read_us8(table + ((size_t)tok[row] * nc + ch) * 128));
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) __builtin_IB_lsc_store_global_uint4(rowbox_at(box[c], row, c0 + ch), 0, v, ST_UCUC);
+}
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5_emb_take(global const Step* hs, global Step* ds, const ulong mine, const int n0, global int* err, global ushort* h,
+                         global ushort* xa, global float* x2, const int S) {
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
+    if (get_group_id(0) == 0) {
+        const int n = sizeof(Step) / 4;
+        for (int i = get_local_id(0); i < n; i += 128) ((global uint*)ds)[i] = ((global const uint*)hs)[i];
+    }
+    if (row >= S) return;
+    const ushort8 e = as_ushort8(slot_take(rowbox_at(mine, row, ch), err, min(ch / n0, 4)));
+    float xv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xv[j] = bf2f(e[j]);
+    #pragma unroll
+    for (int c = 0; c < HC; ++c) intel_sub_group_block_write_us8(h + ((size_t)row * HC + c) * HD + ch * 128, e);
+    put_xa(xv, xa, x2, row, ch);
+}
+// DSpark's Markov embedding, a quarter of the tokens on each of cards 0..3: the holder of token *tok sends its 256 numbers to all.
+WGS(32) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5_mk_send(global const ushort* table, global const int* tok, const int first, const int count, const ulong b0,
+                        const ulong b1, const ulong b2, const ulong b3, const ulong b4) {
+    const int row = *tok - first, sg = get_sub_group_id();
+    if (row < 0 || row >= count) return;
+    const ulong box[5] = {b0, b1, b2, b3, b4};
+    const uint4 v = pack8(intel_sub_group_block_read_us8(table + (size_t)row * 256 + sg * 128));
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) __builtin_IB_lsc_store_global_uint4(rowbox_at(box[c], 0, sg), 0, v, ST_UCUC);
+}
+WGS(32) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5_mk_take(const ulong mine, global int* err, global ushort* out) {
+    const int sg = get_sub_group_id();
+    intel_sub_group_block_write_us8(out + sg * 128, as_ushort8(slot_take(rowbox_at(mine, 0, sg), err, 0)));
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // mHC: 24 mixes and |h|^2 of every row by 128-column chunks (grid (NCH, ceil(rows / 8))), then the Sinkhorn split (grid S).
 // mix[row][32]: pre[4] post[4] comb[4][4].
@@ -1189,20 +1236,6 @@ kernel void tp5p_window(global ushort* ring, global ushort* lin, const int pos0,
 // rows, 3 everybody advances the others' rows. sumbox[source 5][row / 5][NCH][16] uint4, rowbox[row][NCH][16] uint4.
 inline global uint4* sumbox_at(const ulong b, const int src, const int row, const int ch) {
     return (global uint4*)b + (((size_t)src * PROWS5 + row / 5) * NCH + ch) * 16 + get_sub_group_local_id();
-}
-inline global uint4* rowbox_at(const ulong b, const int row, const int ch) {
-    return (global uint4*)b + ((size_t)row * NCH + ch) * 16 + get_sub_group_local_id();
-}
-inline uint4 slot_take(global uint4* p, global int* err, const int who) {
-    uint4 v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
-    int n = 0;
-    while (sub_group_any(any(v == EMPTY))) {
-        __builtin_IB_lsc_fence_global_untyped(FS_TG, FT_NONE);
-        v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
-        if (++n > POLLS) { *err = 1 + who; v = 0u; break; }
-    }
-    __builtin_IB_lsc_store_global_uint4(p, 0, (uint4)(EMPTY), ST_UCUC);
-    return v;
 }
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_send(global const float* part, const int rows, const int card, const ulong b0, const ulong b1, const ulong b2,
