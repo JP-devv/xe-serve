@@ -197,7 +197,8 @@ public:
     // Events that any card's queue may signal or wait for.
     std::vector<ze_event_handle_t> shared_events(int n, bool timed) {
         auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
-        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | (timed ? ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP : 0u);
+        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        if (timed) pd.flags |= ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP;
         pd.count = (uint32_t)n;
         std::vector<ze_device_handle_t> dev;
         for (auto& c : cards) dev.push_back(c.dev);
