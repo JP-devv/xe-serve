@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+//
+// Shared by the decode (dsv41_tp5.cl) and prefill (dsv41_tp5_pre.cl) kernels of the five-card DeepSeek-V4.1 engine.
+#pragma once
+#include "dsv41_tp5_core.clh"
+
+#define SGA __attribute__((intel_reqd_sub_group_size(16)))
+#define WGS(X) __attribute__((reqd_work_group_size(X, 1, 1)))
+#define HD 5120              // hidden size
+#define HC 4                 // mHC copies
+#define NCH 40               // 128-column chunks of a hidden row
+#define MIXS 32              // floats per (row, chunk) of mHC partials: 24 mixes, |h|^2, 7 unused
+#define CARDS 5
+#define SMAX 8               // rows per call
+#define PROWS 2048           // rows of a prompt chunk
+#define PROWS5 410           // the most of them one card owns
+#define MAXU 64
+#define MAXP 72
+
+inline float bf2f(ushort b) { return as_float(((uint)b) << 16); }
+inline ushort f2bf(float f) { uint u = as_uint(f); u += 0x7FFFu + ((u >> 16) & 1u); return (ushort)(u >> 16); }
+inline float bfr(float f) { return bf2f(f2bf(f)); }
+inline float silu_f(float g) { return g / (1.0f + exp(-g)); }
+inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float e4m3_to_f(uint c) { return convert_float(as_half((ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8)))) * 256.0f; }
+inline float e8m0_to_f(uint c) { return c == 0u ? 0x1p-127f : as_float((c & 0xFFu) << 23); }
+inline uint f_to_e8m0(float p) { return (as_uint(p) >> 23) & 0xFFu; }
+inline float pow2_ceil(float v) {
+    const uint b = as_uint(v);
+    const int e = (int)((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
+    return as_float((uint)(e + 127) << 23);
+}
+inline uint f_to_e4m3(float x) {
+    const uint sign = (as_uint(x) >> 24) & 0x80u;
+    const float a = fabs(x);
+    if (a < 0x1p-6f) return sign | (uint)rint(a * 512.0f);
+    const uint b = as_uint(a);
+    const uint r = (b + 0x7FFFFu + ((b >> 20) & 1u)) & 0xFFF00000u;
+    return sign | (((r >> 23) - 120u) << 3) | ((r >> 20) & 7u);
+}
+// nearest e2m1 magnitude code (ties to even code, as f_to_e2m1_val of deepseek_v41_ops.cl) | sign << 3
+inline uint f_to_e2m1(float v) {
+    const float a = fabs(v);
+    uint m = a > 0.25f ? 1u : 0u;
+    m = a >= 0.75f ? 2u : m; m = a > 1.25f ? 3u : m; m = a >= 1.75f ? 4u : m;
+    m = a > 2.5f ? 5u : m; m = a >= 3.5f ? 6u : m; m = a > 5.0f ? 7u : m;
+    return m | ((as_uint(v) >> 31) << 3);
+}
+// nibble s of w as fp32 times sc126 (= scale * 2^126): e2m1 is a tiny float, so one shift + a multiply decode it
+inline float e2m1_at(const uint w, const int s, const float sc126) {
+    const uint t = w >> (4 * s);
+    return as_float(((t & 7u) << 22) | ((t & 8u) << 28)) * sc126;
+}
+
+inline half tohalf(float f) { return convert_half(clamp(f, -65504.0f, 65504.0f)); }
+
+inline void fwht16v(float* x, const int lane) {
+    float v = *x, o;
+    o = sub_group_shuffle_xor(v, 1); v = (lane & 1) ? (o - v) : (v + o);
+    o = sub_group_shuffle_xor(v, 2); v = (lane & 2) ? (o - v) : (v + o);
+    o = sub_group_shuffle_xor(v, 4); v = (lane & 4) ? (o - v) : (v + o);
+    o = sub_group_shuffle_xor(v, 8); v = (lane & 8) ? (o - v) : (v + o);
+    *x = v;
+}
+inline void fwht8s(float* v) {   // H8 over the 8 elements, scaled by 128^-1/2
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) { const float a = v[j], b = v[j + 1]; v[j] = a + b; v[j + 1] = a - b; }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) if (!(j & 2)) { const float a = v[j], b = v[j + 2]; v[j] = a + b; v[j + 2] = a - b; }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { const float a = v[j], b = v[j + 4]; v[j] = (a + b) * EXL3_INV_SQRT128; v[j + 4] = (a - b) * EXL3_INV_SQRT128; }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Tables
+// ------------------------------------------------------------------------------------------------------------
+// One expert on this card. w13: [nt tiles][gate, up][40 * 2 * b13 rows][128] u32. w2: [40 out tiles][nt * 2 * b2 rows][128].
+// vec (fp16): suh1[5120] suh3[5120] svh2[5120] svh1[nt*128] svh3[nt*128] suh2[nt*128].
+typedef struct { ulong w13, w2, vec; ushort b13, b2, nt, t0; } Exp;
+#define DP intel_sub_group_f16_f16_matrix_mad_k16
+#define DPB intel_sub_group_bf16_bf16_matrix_mad_k16
+
+// 1 / rms of row r of a pre-norm stream from its per-chunk sums of squares x2[row][64] (chunks past NCH are zero).
+inline float row_rinv(global const float* x2, const int r, const float eps) {
+    const float4 v = as_float4(intel_sub_group_block_read4((global const uint*)(x2 + (size_t)r * 64)));
+    return 1.0f / sqrt(sub_group_reduce_add(v.s0 + v.s1 + v.s2 + v.s3) / (float)HD + eps);
+}
+
+inline float rope_lane(const float v, const int lane, const float c, const float s) {   // pairs (even, odd) lanes
+    const float o = sub_group_shuffle_xor(v, 1);
+    return (lane & 1) ? o * s + v * c : v * c - o * s;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The step: positions and RoPE rows (cos, sin) of the rows, written by the host, copied to the card first.
+// ------------------------------------------------------------------------------------------------------------
+typedef struct {
+    int pos0, S, pad[14];
+    float csm[SMAX][64];      // main table at the row's position
+    float csc[SMAX][64];      // compressed-attention table at the row's position
+    float csl[SMAX][64];      // the same table at position - 1 (first token of a completed pair)
+} Step;
+
+// 128 columns of the four copies: y (when post) into the residual, then the input of the next sub-block and its squares.
+inline void put_xa(const float* xv, global ushort* xa, global float* x2, const int row, const int ch) {
+    ushort8 o;
+    float sq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { o[j] = f2bf(xv[j]); const float f = bf2f(o[j]); sq += f * f; }
+    intel_sub_group_block_write_us8(xa + (size_t)row * HD + ch * 128, o);
+    sq = sub_group_reduce_add(sq);
+    if (get_sub_group_local_id() == 0) x2[row * 64 + ch] = sq;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The five-card mailbox. inbox[parity 3][source 5][row SMAX][chunk NCH][16 lanes] of uint4: 256 bytes per message.
+// A word is its own flag: EMPTY until the peer's uncached store lands; the reader empties it again.
+// ------------------------------------------------------------------------------------------------------------
+enum LSC_LDCC { LD_DEF = 0, LD_UCUC = 1 };
+enum LSC_STCC { ST_DEF = 0, ST_UCUC = 1 };
+enum LSC_FS { FS_TG = 0, FS_TILE = 2 };
+enum LSC_FT { FT_NONE = 0 };
+uint4 __builtin_IB_lsc_load_global_uint4(const __global uint4* p, int o, enum LSC_LDCC c);
+void __builtin_IB_lsc_store_global_uint4(__global uint4* p, int o, uint4 v, enum LSC_STCC c);
+void __builtin_IB_lsc_fence_global_untyped(enum LSC_FS s, enum LSC_FT f);
+#define EMPTY 0xFFFFFFFFu
+#define POLLS 6000000
+
+inline global uint4* box_at(const ulong box, const int par, const int src, const int row, const int ch) {
+    return (global uint4*)box + (((par * CARDS + src) * SMAX + row) * NCH + ch) * 16 + get_sub_group_local_id();
+}
+inline void box_send(const ulong box, const int par, const int me, const int row, const int ch, const uint4 v) {
+    __builtin_IB_lsc_store_global_uint4(box_at(box, par, me, row, ch), 0, v, ST_UCUC);
+}
+inline uint4 box_take(const ulong mine, const int par, const int src, const int row, const int ch, global int* err) {
+    global uint4* p = box_at(mine, par, src, row, ch);
+    uint4 v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
+    int n = 0;
+    while (sub_group_any(any(v == EMPTY))) {
+        __builtin_IB_lsc_fence_global_untyped(FS_TG, FT_NONE);
+        v = __builtin_IB_lsc_load_global_uint4(p, 0, LD_UCUC);
+        if (++n > POLLS) { *err = 1 + src; v = 0u; break; }
+    }
+    __builtin_IB_lsc_store_global_uint4(p, 0, (uint4)(EMPTY), ST_UCUC);
+    return v;
+}
+inline uint4 pack8(const ushort8 v) { return (uint4)(v.s0 | ((uint)v.s1 << 16), v.s2 | ((uint)v.s3 << 16), v.s4 | ((uint)v.s5 << 16), v.s6 | ((uint)v.s7 << 16)); }
+inline float8 unpack_h(const uint4 w) { return convert_float8(as_half8(w)); }
+
+// residual update and next input: h' = post y + comb^T h, xa = pre . h'
+inline void hc_step(const float* y, global ushort* h, global const float* mix, global ushort* xa, global float* x2, const int row, const int ch) {
+    const uint2 mw = intel_sub_group_block_read2((global const uint*)(mix + row * 32));
+    const float m0 = as_float(mw.s0), m1 = as_float(mw.s1);
+    float pre[4], post[4], comb[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) { pre[i] = sub_group_broadcast(m0, i); post[i] = sub_group_broadcast(m0, 4 + i); }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) comb[i] = i < 8 ? sub_group_broadcast(m0, 8 + i) : sub_group_broadcast(m1, i - 8);
+    ushort8 hv[4], hn[4];
+    global ushort* hp = h + (size_t)row * (HC * HD) + ch * 128;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) hv[c] = intel_sub_group_block_read_us8(hp + c * HD);
+    float xv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = bf2f(hv[0][j]), b = bf2f(hv[1][j]), c = bf2f(hv[2][j]), d = bf2f(hv[3][j]), yv = y[j];
+        float q = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float s = comb[i] * a + comb[4 + i] * b + comb[8 + i] * c + comb[12 + i] * d;
+            hn[i][j] = f2bf(post[i] * yv + s);
+            q += pre[i] * bf2f(hn[i][j]);
+        }
+        xv[j] = q;
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) intel_sub_group_block_write_us8(hp + c * HD, hn[c]);
+    put_xa(xv, xa, x2, row, ch);
+}
+

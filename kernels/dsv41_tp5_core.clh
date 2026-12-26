@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+//
+// EXL3 mul1 decode primitives for the DeepSeek-V4.1 TP5 engine: the state -> weight builders, the H128 helpers and the
+// per-bitrate 128-K block step macros of qwen4_exl3.cl, unchanged, without its kernels. Weights of the TP5 engine are
+// packed per 128-column tile (pitch 512 bytes), so every user of a BLK_STEP macro has N == 128 in scope.
+#pragma once
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
+typedef ushort exl3_ushort64 __attribute__((ext_vector_type(64)));
+
+#if !defined(XE_TARGET_DG2)
+exl3_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+uint8         __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+uint4         __builtin_IB_subgroup_block_read_flat_u32_m4k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
+
+#define EXL3_C_MUL1_F32       0.00676727294921875f
+#define EXL3_D_MUL1_F32      -10.3828125f
+#define EXL3_C_MUL1_4X_F32    0.027069091796875f
+// Zero-bias floor W8 bridge offset: u8 = bsum >> 2, q_s8 = u8 - 128, exact 65536-state mul1 mean c_off = +0.8080705f
+// w_hat = 4 * C_MUL1 * (q_s8 + 0.8080705f) = EXL3_C_MUL1_4X_F32 * q_s8 + EXL3_I8_ZERO_BIAS_F32 (0.000000 DC bias)
+#define EXL3_I8_ZERO_BIAS_F32 (0.8080705f * EXL3_C_MUL1_4X_F32)
+// Exact 65536-state OLS fit for unsigned u8 = bsum >> 2 (zero XOR, zero DC bias, 0.7563% rel RMSE):
+// w_hat = EXL3_A_U8_F32 * u8 + EXL3_B_U8_F32
+#define EXL3_A_U8_F32         0.0270676991f
+#define EXL3_B_U8_F32        -3.4427963255f
+#define EXL3_INV_SQRT128      0.08838834764831845f
+
+// =========================================================================
+// Core Xe2 ISA Primitives (1-cycle uw x ud mul + 1-cycle dp4a, 0 B SLM LUT)
+// =========================================================================
+
+// Exact EXL3 MUL1 pair -> 1 half2 (used in FP16 DPAS prefill, zero a_sum registers)
+inline int exl3_mul1_pair_f16_exact(const ushort s0, const ushort s1) {
+    const uint b0 = dot_acc_sat(as_uchar4((uint)s0 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0x6400u);
+    const uint b1 = dot_acc_sat(as_uchar4((uint)s1 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0x6400u);
+    const half c_h = as_half((ushort)0x1EEEu);
+    const half d_h = as_half((ushort)0xC931u);
+    const half v0 = fma(as_half((ushort)b0), c_h, d_h);
+    const half v1 = fma(as_half((ushort)b1), c_h, d_h);
+    return as_int((ushort2)(as_ushort(v0), as_ushort(v1)));
+}
+
+// EXL3 MUL1 pair -> 1 half2 holding exact FP16 (1024 + bsum0, 1024 + bsum1).
+// Deferred affine (C_MUL1, D_MUL1) is applied once in the decode epilogue.
+inline int exl3_mul1_pair_raw1024(const ushort s0, const ushort s1) {
+    const uint b0 = dot_acc_sat(as_uchar4((uint)s0 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0x6400u);
+    const uint b1 = dot_acc_sat(as_uchar4((uint)s1 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0x6400u);
+    return as_int(b0 | (b1 << 16));
+}
+
+// Zero-bias INT8 DPAS bridge: 4 EXL3 MUL1 states -> 1 signed int8x4 (int32 DPAS B word).
+// Uses floor (bsum >> 2) with zero +2u bias in dp4a; paired with c_off = +0.807925f in epilogue.
+inline int exl3_mul1_quad_i8(const ushort s0, const ushort s1, const ushort s2, const ushort s3) {
+    const uint u0 = dot_acc_sat(as_uchar4((uint)s0 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2;
+    const uint u1 = dot_acc_sat(as_uchar4((uint)s1 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2;
+    const uint u2 = dot_acc_sat(as_uchar4((uint)s2 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2;
+    const uint u3 = dot_acc_sat(as_uchar4((uint)s3 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2;
+    const uint pk = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24);
+    return as_int(pk ^ 0x80808080u);
+}
+
+inline int8 exl3_tile_f16_raw_from_v4(const uint v0, const uint v1, const uint v2, const uint v3,
+                                      const uint sh0, const uint sh1, const uint sh2, const uint sh3) {
+    return (int8)(
+        exl3_mul1_pair_raw1024((ushort)(v0 >> sh0), (ushort)(v0 >> sh1)),
+        exl3_mul1_pair_raw1024((ushort)(v1 >> sh0), (ushort)(v1 >> sh1)),
+        exl3_mul1_pair_raw1024((ushort)(v2 >> sh0), (ushort)(v2 >> sh1)),
+        exl3_mul1_pair_raw1024((ushort)(v3 >> sh0), (ushort)(v3 >> sh1)),
+        exl3_mul1_pair_raw1024((ushort)(v0 >> sh2), (ushort)(v0 >> sh3)),
+        exl3_mul1_pair_raw1024((ushort)(v1 >> sh2), (ushort)(v1 >> sh3)),
+        exl3_mul1_pair_raw1024((ushort)(v2 >> sh2), (ushort)(v2 >> sh3)),
+        exl3_mul1_pair_raw1024((ushort)(v3 >> sh2), (ushort)(v3 >> sh3))
+    );
+}
+
+inline int8 exl3_tile_f16_exact_from_v4(const uint v0, const uint v1, const uint v2, const uint v3,
+                                        const uint sh0, const uint sh1, const uint sh2, const uint sh3) {
+    return (int8)(
+        exl3_mul1_pair_f16_exact((ushort)(v0 >> sh0), (ushort)(v0 >> sh1)),
+        exl3_mul1_pair_f16_exact((ushort)(v1 >> sh0), (ushort)(v1 >> sh1)),
+        exl3_mul1_pair_f16_exact((ushort)(v2 >> sh0), (ushort)(v2 >> sh1)),
+        exl3_mul1_pair_f16_exact((ushort)(v3 >> sh0), (ushort)(v3 >> sh1)),
+        exl3_mul1_pair_f16_exact((ushort)(v0 >> sh2), (ushort)(v0 >> sh3)),
+        exl3_mul1_pair_f16_exact((ushort)(v1 >> sh2), (ushort)(v1 >> sh3)),
+        exl3_mul1_pair_f16_exact((ushort)(v2 >> sh2), (ushort)(v2 >> sh3)),
+        exl3_mul1_pair_f16_exact((ushort)(v3 >> sh2), (ushort)(v3 >> sh3))
+    );
+}
+
+inline int4 exl3_tile_i8_from_v4(const uint v0, const uint v1, const uint v2, const uint v3,
+                                 const uint sh0, const uint sh1, const uint sh2, const uint sh3) {
+    return (int4)(
+        exl3_mul1_quad_i8((ushort)(v0 >> sh0), (ushort)(v0 >> sh1), (ushort)(v1 >> sh0), (ushort)(v1 >> sh1)),
+        exl3_mul1_quad_i8((ushort)(v2 >> sh0), (ushort)(v2 >> sh1), (ushort)(v3 >> sh0), (ushort)(v3 >> sh1)),
+        exl3_mul1_quad_i8((ushort)(v0 >> sh2), (ushort)(v0 >> sh3), (ushort)(v1 >> sh2), (ushort)(v1 >> sh3)),
+        exl3_mul1_quad_i8((ushort)(v2 >> sh2), (ushort)(v2 >> sh3), (ushort)(v3 >> sh2), (ushort)(v3 >> sh3))
+    );
+}
+
+// Unsigned u8 = bsum >> 2 packed for intel_sub_group_i8_u8_matrix_mad_k32 (0 XOR ops, 367 TOPS)
+inline uint exl3_mul1_quad_u8(const ushort s0, const ushort s1, const ushort s2, const ushort s3) {
+    const uchar u0 = (uchar)(dot_acc_sat(as_uchar4((uint)s0 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2);
+    const uchar u1 = (uchar)(dot_acc_sat(as_uchar4((uint)s1 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2);
+    const uchar u2 = (uchar)(dot_acc_sat(as_uchar4((uint)s2 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2);
+    const uchar u3 = (uchar)(dot_acc_sat(as_uchar4((uint)s3 * 0x83DCD12Du), (uchar4)(1, 1, 1, 1), 0u) >> 2);
+    return as_uint((uchar4)(u0, u1, u2, u3));
+}
+
+inline uint4 exl3_tile_u8_from_v4(const uint v0, const uint v1, const uint v2, const uint v3,
+                                  const uint sh0, const uint sh1, const uint sh2, const uint sh3) {
+    return (uint4)(
+        exl3_mul1_quad_u8((ushort)(v0 >> sh0), (ushort)(v0 >> sh1), (ushort)(v1 >> sh0), (ushort)(v1 >> sh1)),
+        exl3_mul1_quad_u8((ushort)(v2 >> sh0), (ushort)(v2 >> sh1), (ushort)(v3 >> sh0), (ushort)(v3 >> sh1)),
+        exl3_mul1_quad_u8((ushort)(v0 >> sh2), (ushort)(v0 >> sh3), (ushort)(v1 >> sh2), (ushort)(v1 >> sh3)),
+        exl3_mul1_quad_u8((ushort)(v2 >> sh2), (ushort)(v2 >> sh3), (ushort)(v3 >> sh2), (ushort)(v3 >> sh3))
+    );
+}
+
+// =========================================================================
+// Direct Zero-a0.0 Register-Swizzle Bitstream Builders (All 9 Bitrates)
+// =========================================================================
+
+inline uint exl3_sel_lo(const uint r, const uint rx, const int ch) { return (ch == 0) ? r : rx; }
+inline uint exl3_sel_hi(const uint r, const uint rx, const int ch) { return (ch == 0) ? rx : r; }
+
+// --- b3 (K=1.5, fractional MASK=0xAAAA): 3 rows per 4 tiles (6 rows/blk), shifts (15, 13, 12, 10) ---
+inline void exl3_b3_build_v4_from_w2(const uint w0, const uint w1, const int ch,
+                                     uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp_hi = intel_sub_group_shuffle_up(w1, w1, 1) >> 16;
+    if (ch == 0) {
+        *v0 = (wp_hi << 16) | (w0 >> 16);
+        *v1 = (wp_hi << 28) | (w0 >>  4);
+        *v2 = (w0 <<  8) | (w1 >> 24);
+        *v3 = (w0 << 20) | (w1 >> 12);
+    } else {
+        *v0 = (wp_hi << 22) | (w0 >> 10);
+        *v1 = (w0 <<  2) | (w1 >> 30);
+        *v2 = (w0 << 14) | (w1 >> 18);
+        *v3 = (w0 << 26) | (w1 >>  6);
+    }
+}
+
+// --- b4 (K=2.0): 1 row/tile, shifts (14, 12, 10, 8); branchless select eliminates 50% SIMD divergence ---
+inline void exl3_b4_build_v4(const uint r0, const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint r0x = sub_group_shuffle_xor(r0, 8);
+    const uint w0  = exl3_sel_lo(r0, r0x, ch);
+    const uint w1  = exl3_sel_hi(r0, r0x, ch);
+    const uint wp  = intel_sub_group_shuffle_up(w1, w1, 1);
+    const uint m0  = (uint)(-(ch == 0));
+    *v0 = select((wp << 24) | (w0 >>  8), (wp << 16) | (w0 >> 16), m0);
+    *v1 = select((w0 <<  8) | (w1 >> 24), w0,                      m0);
+    *v2 = select((w0 << 24) | (w1 >>  8), (w0 << 16) | (w1 >> 16), m0);
+    *v3 = select((w1 <<  8),              w1,                      m0);
+}
+
+// --- b5 (K=2.5, fractional MASK=0xAAAA): 5 rows per 4 tiles, shifts (14, 11, 9, 6) ---
+inline void exl3_b5_build_v4_from_w3(const uint w0, const uint w1, const uint w2, const int ch,
+                                     uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp_hi = intel_sub_group_shuffle_up(w2, w2, 1) >> 16;
+    if (ch == 0) {
+        *v0 = (wp_hi << 16) | (w0 >> 16);
+        *v1 = (w0 <<  4) | (w1 >> 28);
+        *v2 = (w0 << 24) | (w1 >>  8);
+        *v3 = (w1 << 12) | (w2 >> 20);
+    } else {
+        *v0 = (wp_hi << 26) | (w0 >>  6);
+        *v1 = (w0 << 14) | (w1 >> 18);
+        *v2 = (w1 <<  2) | (w2 >> 30);
+        *v3 = (w1 << 22) | (w2 >> 10);
+    }
+}
+
+// --- b6 (K=3.0): 3 rows per 2 tiles, shifts (13, 10, 7, 4); branchless select eliminates 50% SIMD divergence ---
+inline void exl3_b6_build_v4_from_w3(const uint w0, const uint w1, const uint w2, const int ch,
+                                     uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp = intel_sub_group_shuffle_up(w2, w2, 1);
+    const uint m0 = (uint)(-(ch == 0));
+    *v0 = select((wp << 28) | (w0 >>  4), (wp << 16) | (w0 >> 16), m0);
+    *v1 = select((w0 << 20) | (w1 >> 12), (w0 <<  8) | (w1 >> 24), m0);
+    *v2 = select((w1 << 12) | (w2 >> 20), w1,                      m0);
+    *v3 = select((w2 <<  4),              (w1 << 24) | (w2 >>  8), m0);
+}
+
+// --- b7 (K=3.5, fractional MASK=0xAAAA): 7 rows per 4 tiles, shifts (13, 9, 6, 2) ---
+inline void exl3_b7_build_v4_from_w4(const uint w0, const uint w1, const uint w2, const uint w3, const int ch,
+                                     uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp_hi = intel_sub_group_shuffle_up(w3, w3, 1) >> 16;
+    if (ch == 0) {
+        *v0 = (wp_hi << 16) | (w0 >> 16);
+        *v1 = (w0 << 12) | (w1 >> 20);
+        *v2 = (w1 <<  8) | (w2 >> 24);
+        *v3 = (w2 <<  4) | (w3 >> 28);
+    } else {
+        *v0 = (wp_hi << 30) | (w0 >>  2);
+        *v1 = (w0 << 26) | (w1 >>  6);
+        *v2 = (w1 << 22) | (w2 >> 10);
+        *v3 = (w2 << 18) | (w3 >> 14);
+    }
+}
+
+// --- b8 (K=4.0): 2 rows/tile, shifts (12, 8, 4, 0); every 32-bit window is two aligned halfwords, so it is assembled
+//     from 16-bit selects of the raw rows (no shl/shr/or, no intermediate word selects) ---
+inline void exl3_b8_build_v4(const uint r0, const uint r1, const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint r0x = sub_group_shuffle_xor(r0, 8);
+    const uint r1x = sub_group_shuffle_xor(r1, 8);
+    const uint w3  = exl3_sel_hi(r1, r1x, ch);
+    const ushort2 hp  = as_ushort2(intel_sub_group_shuffle_up(w3, w3, 1));
+    const ushort2 h0  = as_ushort2(r0), h0x = as_ushort2(r0x);
+    const ushort2 h1  = as_ushort2(r1), h1x = as_ushort2(r1x);
+    *v0 = as_uint((ushort2)((ch == 0) ? h0.s1  : h0x.s0, (ch == 0) ? hp.s0  : h0x.s1));
+    *v1 = as_uint((ushort2)((ch == 0) ? h0x.s1 : h0.s0,  (ch == 0) ? h0.s0  : h0.s1));
+    *v2 = as_uint((ushort2)((ch == 0) ? h1.s1  : h1x.s0, (ch == 0) ? h0x.s0 : h1x.s1));
+    *v3 = as_uint((ushort2)((ch == 0) ? h1x.s1 : h1.s0,  (ch == 0) ? h1.s0  : h1.s1));
+}
+
+// --- b10 (K=5.0): 5 rows per 2 tiles, shifts (15, 10, 5, 0). Row r holds S[2r + ch] and its shuffle rx holds
+//     S[2r + 1 - ch], so both tiles are built from the raw rows with one funnel shift per window and a per-lane
+//     shift count: no divergent branch and no intermediate S[] selects ---
+// First tile: S[0..4] = lo(r0) hi(r0) lo(r1) hi(r1) lo(r2).
+inline void exl3_b10_build_t0(const uint r0, const uint r0x, const uint r1, const uint r1x, const uint r2, const uint r2x,
+                              const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint s4 = exl3_sel_lo(r2, r2x, ch);
+    const uint wp = intel_sub_group_shuffle_up(s4, s4, 1);
+    const uint m0 = (uint)(-(ch == 0));
+    const uint sa = 8u + (m0 & 12u), sb = 16u + (m0 & 12u), sc = 24u - (m0 & 20u);
+    *v0 = (select(r0x, wp, m0) << sa) | (r0 >> (32u - sa));
+    *v1 = (r0 << sb) | (select(r1x, r0x, m0) >> (32u - sb));
+    *v2 = (select(r1x, r1, m0) << sc) | (select(r1, r1x, m0) >> (32u - sc));
+    *v3 = select(r2x, (r1x << 12) | (r2 >> 20), m0);
+}
+
+// Second tile: S[5..9] = hi(r2) lo(r3) hi(r3) lo(r4) hi(r4).
+inline void exl3_b10_build_t1(const uint r2, const uint r2x, const uint r3, const uint r3x, const uint r4, const uint r4x,
+                              const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint s9 = exl3_sel_hi(r4, r4x, ch);
+    const uint wp = intel_sub_group_shuffle_up(s9, s9, 1);
+    const uint m0 = (uint)(-(ch == 0));
+    const uint sa = 8u + (m0 & 12u), sb = 16u + (m0 & 12u), sc = 24u - (m0 & 20u);
+    const uint mid = select(r3x, r2x, m0);
+    *v0 = (select(r2, wp, m0) << sa) | (mid >> (32u - sa));
+    *v1 = (mid << sb) | (r3 >> (32u - sb));
+    *v2 = (select(r3, r3x, m0) << sc) | (select(r4x, r4, m0) >> (32u - sc));
+    *v3 = select(r4, (r4 << 12) | (r4x >> 20), m0);
+}
+
+// --- b12 (K=6.0): 3 rows/tile, direct scalar extraction (zero a0.0) ---
+#define EXL3_DEF_B12_TILE(FN_NAME, PAIR_FN) \
+inline int8 FN_NAME(const uint r0, const uint r1, const uint r2, const int ch) { \
+    const uint r0x = sub_group_shuffle_xor(r0, 8); \
+    const uint r1x = sub_group_shuffle_xor(r1, 8); \
+    const uint r2x = sub_group_shuffle_xor(r2, 8); \
+    const uint w0 = exl3_sel_lo(r0, r0x, ch); \
+    const uint w1 = exl3_sel_hi(r0, r0x, ch); \
+    const uint w2 = exl3_sel_lo(r1, r1x, ch); \
+    const uint w3 = exl3_sel_hi(r1, r1x, ch); \
+    const uint w4 = exl3_sel_lo(r2, r2x, ch); \
+    const uint w5 = exl3_sel_hi(r2, r2x, ch); \
+    const uint wp = intel_sub_group_shuffle_up(w5, w5, 1); \
+    const int c1 = ch; \
+    return (int8)( \
+        PAIR_FN((ushort)select((wp <<  6u) | (w0 >> 26u), w0 >>  2u,                 c1), \
+                (ushort)select((wp << 12u) | (w0 >> 20u), (w0 <<  4u) | (w1 >> 28u), c1)), \
+        PAIR_FN((ushort)select(w1 >> 10u,                 (w1 << 14u) | (w2 >> 18u), c1), \
+                (ushort)select(w1 >>  4u,                 w2 >> 12u,                 c1)), \
+        PAIR_FN((ushort)select((w2 <<  6u) | (w3 >> 26u), w3 >>  2u,                 c1), \
+                (ushort)select((w2 << 12u) | (w3 >> 20u), (w3 <<  4u) | (w4 >> 28u), c1)), \
+        PAIR_FN((ushort)select(w4 >> 10u,                 (w4 << 14u) | (w5 >> 18u), c1), \
+                (ushort)select(w4 >>  4u,                 w5 >> 12u,                 c1)), \
+        PAIR_FN((ushort)select(w0 >> 14u,                 (w0 << 10u) | (w1 >> 22u), c1), \
+                (ushort)select(w0 >>  8u,                 w1 >> 16u,                 c1)), \
+        PAIR_FN((ushort)select((w1 <<  2u) | (w2 >> 30u), w2 >>  6u,                 c1), \
+                (ushort)select((w1 <<  8u) | (w2 >> 24u), w2,                        c1)), \
+        PAIR_FN((ushort)select(w3 >> 14u,                 (w3 << 10u) | (w4 >> 22u), c1), \
+                (ushort)select(w3 >>  8u,                 w4 >> 16u,                 c1)), \
+        PAIR_FN((ushort)select((w4 <<  2u) | (w5 >> 30u), w5 >>  6u,                 c1), \
+                (ushort)select((w4 <<  8u) | (w5 >> 24u), w5,                        c1)) \
+    ); \
+}
+
+EXL3_DEF_B12_TILE(exl3_b12_tile_f16_raw,   exl3_mul1_pair_raw1024)
+EXL3_DEF_B12_TILE(exl3_b12_tile_f16_exact, exl3_mul1_pair_f16_exact)
+#undef EXL3_DEF_B12_TILE
+
+// --- b14 (K=7.0): 7 rows per 2 tiles, direct scalar extraction (zero a0.0) ---
+#define EXL3_DEF_B14_TILE(FN_NAME, PAIR_FN) \
+inline int8 FN_NAME(const uint w0, const uint w1, const uint w2, const uint w3, \
+                    const uint w4, const uint w5, const uint w6, const int ch) { \
+    const uint wp = intel_sub_group_shuffle_up(w6, w6, 1); \
+    if (ch == 0) { \
+        return (int8)( \
+            PAIR_FN((ushort)((wp <<  7u) | (w0 >> 25u)), (ushort)((wp << 14u) | (w0 >> 18u))), \
+            PAIR_FN((ushort)(w1 >>  1u),                 (ushort)((w1 <<  6u) | (w2 >> 26u))), \
+            PAIR_FN((ushort)(w3 >>  9u),                 (ushort)(w3 >>  2u)), \
+            PAIR_FN((ushort)((w4 << 15u) | (w5 >> 17u)), (ushort)(w5 >> 10u)), \
+            PAIR_FN((ushort)(w0 >> 11u),                 (ushort)(w0 >>  4u)), \
+            PAIR_FN((ushort)((w1 << 13u) | (w2 >> 19u)), (ushort)(w2 >> 12u)), \
+            PAIR_FN((ushort)((w3 <<  5u) | (w4 >> 27u)), (ushort)((w3 << 12u) | (w4 >> 20u))), \
+            PAIR_FN((ushort)(w5 >>  3u),                 (ushort)((w5 <<  4u) | (w6 >> 28u))) \
+        ); \
+    } else { \
+        return (int8)( \
+            PAIR_FN((ushort)((w0 <<  3u) | (w1 >> 29u)), (ushort)((w0 << 10u) | (w1 >> 22u))), \
+            PAIR_FN((ushort)(w2 >>  5u),                 (ushort)((w2 <<  2u) | (w3 >> 30u))), \
+            PAIR_FN((ushort)(w4 >> 13u),                 (ushort)(w4 >>  6u)), \
+            PAIR_FN((ushort)((w5 << 11u) | (w6 >> 21u)), (ushort)(w6 >> 14u)), \
+            PAIR_FN((ushort)(w1 >> 15u),                 (ushort)(w1 >>  8u)), \
+            PAIR_FN((ushort)((w2 <<  9u) | (w3 >> 23u)), (ushort)(w3 >> 16u)), \
+            PAIR_FN((ushort)((w4 <<  1u) | (w5 >> 31u)), (ushort)((w4 <<  8u) | (w5 >> 24u))), \
+            PAIR_FN((ushort)(w6 >>  7u),                 (ushort)(w6)) \
+        ); \
+    } \
+}
+
+EXL3_DEF_B14_TILE(exl3_b14_tile_f16_raw,   exl3_mul1_pair_raw1024)
+EXL3_DEF_B14_TILE(exl3_b14_tile_f16_exact, exl3_mul1_pair_f16_exact)
+#undef EXL3_DEF_B14_TILE
+
+// --- b16 (K=8.0): 4 rows/tile, direct scalar extraction (zero a0.0) ---
+#define EXL3_DEF_B16_TILE(FN_NAME, PAIR_FN) \
+inline int8 FN_NAME(const uint r0, const uint r1, const uint r2, const uint r3, const int ch) { \
+    const uint r0x = sub_group_shuffle_xor(r0, 8); \
+    const uint r1x = sub_group_shuffle_xor(r1, 8); \
+    const uint r2x = sub_group_shuffle_xor(r2, 8); \
+    const uint r3x = sub_group_shuffle_xor(r3, 8); \
+    const uint w0 = exl3_sel_lo(r0, r0x, ch); \
+    const uint w1 = exl3_sel_hi(r0, r0x, ch); \
+    const uint w2 = exl3_sel_lo(r1, r1x, ch); \
+    const uint w3 = exl3_sel_hi(r1, r1x, ch); \
+    const uint w4 = exl3_sel_lo(r2, r2x, ch); \
+    const uint w5 = exl3_sel_hi(r2, r2x, ch); \
+    const uint w6 = exl3_sel_lo(r3, r3x, ch); \
+    const uint w7 = exl3_sel_hi(r3, r3x, ch); \
+    const uint wp = intel_sub_group_shuffle_up(w7, w7, 1); \
+    if (ch == 0) { \
+        return (int8)( \
+            PAIR_FN((ushort)((wp << 8u) | (w0 >> 24u)), (ushort)(w0 >> 16u)), \
+            PAIR_FN((ushort)((w1 << 8u) | (w2 >> 24u)), (ushort)(w2 >> 16u)), \
+            PAIR_FN((ushort)((w3 << 8u) | (w4 >> 24u)), (ushort)(w4 >> 16u)), \
+            PAIR_FN((ushort)((w5 << 8u) | (w6 >> 24u)), (ushort)(w6 >> 16u)), \
+            PAIR_FN((ushort)(w0 >> 8u),                 (ushort)(w0)), \
+            PAIR_FN((ushort)(w2 >> 8u),                 (ushort)(w2)), \
+            PAIR_FN((ushort)(w4 >> 8u),                 (ushort)(w4)), \
+            PAIR_FN((ushort)(w6 >> 8u),                 (ushort)(w6)) \
+        ); \
+    } else { \
+        return (int8)( \
+            PAIR_FN((ushort)((w0 << 8u) | (w1 >> 24u)), (ushort)(w1 >> 16u)), \
+            PAIR_FN((ushort)((w2 << 8u) | (w3 >> 24u)), (ushort)(w3 >> 16u)), \
+            PAIR_FN((ushort)((w4 << 8u) | (w5 >> 24u)), (ushort)(w5 >> 16u)), \
+            PAIR_FN((ushort)((w6 << 8u) | (w7 >> 24u)), (ushort)(w7 >> 16u)), \
+            PAIR_FN((ushort)(w1 >> 8u),                 (ushort)(w1)), \
+            PAIR_FN((ushort)(w3 >> 8u),                 (ushort)(w3)), \
+            PAIR_FN((ushort)(w5 >> 8u),                 (ushort)(w5)), \
+            PAIR_FN((ushort)(w7 >> 8u),                 (ushort)(w7)) \
+        ); \
+    } \
+}
+
+EXL3_DEF_B16_TILE(exl3_b16_tile_f16_raw,   exl3_mul1_pair_raw1024)
+EXL3_DEF_B16_TILE(exl3_b16_tile_f16_exact, exl3_mul1_pair_f16_exact)
+#undef EXL3_DEF_B16_TILE
+
+// =========================================================================
+// Kronecker H128 = H8 (cross-SG) x H16 (in-SG) Butterfly Helpers
+// =========================================================================
+inline float exl3_fwht16_lane(float x, const int lane) {
+    float o;
+    o = sub_group_shuffle_xor(x, 1); x = (lane & 1) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 2); x = (lane & 2) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 4); x = (lane & 4) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 8); x = (lane & 8) ? (o - x) : (x + o);
+    return x;
+}
+
+inline void exl3_fwht128_sg16(float v[8], const int lane) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = exl3_fwht16_lane(v[j], lane);
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        v[j]     = (a + b) * EXL3_INV_SQRT128;
+        v[j + 4] = (a - b) * EXL3_INV_SQRT128;
+    }
+}
+
+inline float exl3_h8_row(const float s0, const float s1, const float s2, const float s3,
+                         const float s4, const float s5, const float s6, const float s7,
+                         const int n_sg) {
+    const float a0 = s0 + ((n_sg & 1) ? -s1 : s1);
+    const float a1 = s2 + ((n_sg & 1) ? -s3 : s3);
+    const float a2 = s4 + ((n_sg & 1) ? -s5 : s5);
+    const float a3 = s6 + ((n_sg & 1) ? -s7 : s7);
+    const float b0 = a0 + ((n_sg & 2) ? -a1 : a1);
+    const float b1 = a2 + ((n_sg & 2) ? -a3 : a3);
+    return (b0 + ((n_sg & 4) ? -b1 : b1)) * EXL3_INV_SQRT128;
+}
+
+#define EXL3_BLK_STEP_b3(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 6)); \
+    const uint _wa[6] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5}; \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint _r0 = _wa[_hi * 3 + 0], _r1 = _wa[_hi * 3 + 1], _r2 = _wa[_hi * 3 + 2]; \
+        const uint _r0x = sub_group_shuffle_xor(_r0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_r1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_r2, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_r0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_r0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_r1, _r1x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s0, _s1, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            exl3_b3_build_v4_from_w2((_s1 << 16) | (_s2 >> 16), _s2 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_PAIR(_hi * 2 + 0, _b0, _b1); \
+        } \
+        { \
+            const uint _s3 = exl3_sel_hi(_r1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_r2, _r2x, ch); \
+            const uint _s5 = exl3_sel_hi(_r2, _r2x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s3, _s4, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            exl3_b3_build_v4_from_w2((_s4 << 16) | (_s5 >> 16), _s5 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_PAIR(_hi * 2 + 1, _b0, _b1); \
+        } \
+    } \
+}
+
+// --- b4 (rows_per_blk = 8) ---
+#define EXL3_BLK_STEP_b4(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 8)); \
+    const uint _wa[8] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5, _w.s6, _w.s7}; \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b4_build_v4(_wa[2 * _p + 0], ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 12u, 10u, 8u); \
+        exl3_b4_build_v4(_wa[2 * _p + 1], ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 12u, 10u, 8u); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
+
+// --- b5 (rows_per_blk = 10, 2 halves x 5 rows) ---
+#define EXL3_BLK_STEP_b5(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 10 + _hi * 5)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_w.s0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_w.s0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_w.s1, _r1x, ch); \
+            const uint _s3 = exl3_sel_hi(_w.s1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_w.s2, _r2x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b5_build_v4_from_w3(_s0, _s1, _s2, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            exl3_b5_build_v4_from_w3((_s2 << 16) | (_s3 >> 16), (_s3 << 16) | (_s4 >> 16), _s4 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_PAIR(_hi * 2 + 0, _b0, _b1); \
+        } \
+        { \
+            const uint _s5 = exl3_sel_hi(_w.s2, _r2x, ch); \
+            const uint _s6 = exl3_sel_lo(_w.s3, _r3x, ch); \
+            const uint _s7 = exl3_sel_hi(_w.s3, _r3x, ch); \
+            const uint _s8 = exl3_sel_lo(_w.s4, _r4x, ch); \
+            const uint _s9 = exl3_sel_hi(_w.s4, _r4x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b5_build_v4_from_w3(_s5, _s6, _s7, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            exl3_b5_build_v4_from_w3((_s7 << 16) | (_s8 >> 16), (_s8 << 16) | (_s9 >> 16), _s9 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_PAIR(_hi * 2 + 1, _b0, _b1); \
+        } \
+    } \
+}
+
+// --- b6 (rows_per_blk = 12, 2 independent halves x 6 rows via m8; zero live carry between halves -> 0-spill on Xe2 & Xe3) ---
+#define EXL3_BLK_STEP_b6_PAIR(RA, RB, RC, P_IDX, TILE_FN, STEP_PAIR) { \
+    const uint _rax = sub_group_shuffle_xor((RA), 8); \
+    const uint _rbx = sub_group_shuffle_xor((RB), 8); \
+    uint _v0, _v1, _v2, _v3; \
+    exl3_b6_build_v4_from_w3(exl3_sel_lo((RA), _rax, ch), exl3_sel_hi((RA), _rax, ch), exl3_sel_lo((RB), _rbx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+    const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+    const uint _rcx = sub_group_shuffle_xor((RC), 8); \
+    exl3_b6_build_v4_from_w3(exl3_sel_hi((RB), _rbx, ch), exl3_sel_lo((RC), _rcx, ch), exl3_sel_hi((RC), _rcx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+    const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+    STEP_PAIR((P_IDX), _b0, _b1); \
+}
+#define EXL3_BLK_STEP_b6(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12 + _hi * 6)); \
+        EXL3_BLK_STEP_b6_PAIR(_w.s0, _w.s1, _w.s2, _hi * 2 + 0, TILE_FN, STEP_PAIR); \
+        EXL3_BLK_STEP_b6_PAIR(_w.s3, _w.s4, _w.s5, _hi * 2 + 1, TILE_FN, STEP_PAIR); \
+    } \
+}
+
+// --- b7 (rows_per_blk = 14, 2 halves x 7 rows) ---
+#define EXL3_BLK_STEP_b7(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 14 + _hi * 7)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        const uint _r5x = sub_group_shuffle_xor(_w.s5, 8); \
+        const uint _r6x = sub_group_shuffle_xor(_w.s6, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_w.s0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_w.s0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_w.s1, _r1x, ch); \
+            const uint _s3 = exl3_sel_hi(_w.s1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_w.s2, _r2x, ch); \
+            const uint _s5 = exl3_sel_hi(_w.s2, _r2x, ch); \
+            const uint _s6 = exl3_sel_lo(_w.s3, _r3x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b7_build_v4_from_w4(_s0, _s1, _s2, _s3, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            exl3_b7_build_v4_from_w4((_s3 << 16) | (_s4 >> 16), (_s4 << 16) | (_s5 >> 16), (_s5 << 16) | (_s6 >> 16), _s6 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_PAIR(_hi * 2 + 0, _b0, _b1); \
+        } \
+        { \
+            const uint _s7  = exl3_sel_hi(_w.s3, _r3x, ch); \
+            const uint _s8  = exl3_sel_lo(_w.s4, _r4x, ch); \
+            const uint _s9  = exl3_sel_hi(_w.s4, _r4x, ch); \
+            const uint _s10 = exl3_sel_lo(_w.s5, _r5x, ch); \
+            const uint _s11 = exl3_sel_hi(_w.s5, _r5x, ch); \
+            const uint _s12 = exl3_sel_lo(_w.s6, _r6x, ch); \
+            const uint _s13 = exl3_sel_hi(_w.s6, _r6x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b7_build_v4_from_w4(_s7, _s8, _s9, _s10, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            exl3_b7_build_v4_from_w4((_s10 << 16) | (_s11 >> 16), (_s11 << 16) | (_s12 >> 16), (_s12 << 16) | (_s13 >> 16), _s13 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_PAIR(_hi * 2 + 1, _b0, _b1); \
+        } \
+    } \
+}
+
+// --- b8 (rows_per_blk = 16, 4 independent pairs x 4 rows via m4; saves 4 GRFs -> 0-spill on Xe2 & Xe3) ---
+#define EXL3_BLK_STEP_b8(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint4 _w = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 16 + _p * 4)); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b8_build_v4(_w.s0, _w.s1, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+        exl3_b8_build_v4(_w.s2, _w.s3, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
+
+// --- b10 (rows_per_blk = 20, 4 pairs x 5 rows) ---
+#define EXL3_BLK_STEP_b10(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 20 + _p * 5)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b10_build_t0(_w.s0, _r0x, _w.s1, _r1x, _w.s2, _r2x, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 10u, 5u, 0u); \
+        exl3_b10_build_t1(_w.s2, _r2x, _w.s3, _r3x, _w.s4, _r4x, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 10u, 5u, 0u); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
+
+// --- b12 (rows_per_blk = 24, 4 pairs x 6 rows) ---
+#define EXL3_BLK_STEP_b12(W_PTR, TOT_R, BLK, DIRECT_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 24 + _p * 6)); \
+        const int8 _b0 = DIRECT_FN(_w.s0, _w.s1, _w.s2, ch); \
+        const int8 _b1 = DIRECT_FN(_w.s3, _w.s4, _w.s5, ch); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
+

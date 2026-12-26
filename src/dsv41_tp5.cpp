@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+#include "dsv41_tp5.hpp"
+
+#include "deepseek_v41_engram.hpp"
+#include "dsv41_tp5_host.hpp"
+#include "dsv41_tp5_rt.hpp"
+#include "qwen4_exl3.hpp"
+#include "safetensors.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace xe2 {
+namespace {
+
+using tp5::Rec;
+using tp5::Rt;
+
+constexpr int NM = 3, BLOCK = 5, ME = 128, MTOPK = 3, MR = 256, NOISE = 128799;     // DSpark
+constexpr int H = 5120, HC = 4, I = 2304, E = 384, TOPK = 6, NC = 5, SM = 8, NL = 40, V = 129280, VS = V / NC;
+constexpr int QL = 1280, OL = 1024, HD = 512, WIN_RING = 256;
+constexpr float kNormEps = 1e-20f, kHcEps = 1e-6f;
+constexpr int kSinkhorn = 20;
+
+// Device structures (kernels/dsv41_tp5.cl)
+struct Exp { uint64_t w13, w2, vec; uint16_t b13, b2, nt, t0; };
+struct Grp { int n_u, n_p, pad[14]; int ue[64], un[64], up0[64], us[64]; int prow[72], pexp[72]; float pw[72]; };
+struct Job {
+    uint64_t w = 0, suh = 0, svh = 0, in = 0, out = 0, x2 = 0, cs = 0, nw = 0;
+    int bits = 0, kb = 0, in_mode = 0, post = 0, P = 1, in_stride = 0, part_stride = 0, out_stride = 0, part_out = 0, tile_words = 0, pad[2] = {0, 0};
+};
+struct Step { int pos0, S, pad[14]; float csm[SM][64], csc[SM][64], csl[SM][64]; };
+
+bool kv_src(int l) { return l == 2 || l == 8 || l == 14 || l == 20; }
+bool idx_src(int l) { return kv_src(l) || l == 24 || l == 28 || l == 32 || l == 36; }
+int ratio_of(int l) { return l < 2 || l >= NL ? 0 : l < 20 ? 2 : 1; }
+int engram_of(int l) { return l == 1 ? 0 : l == 14 ? 1 : -1; }
+
+void parallel(int n, int threads, const std::function<void(int, int)>& f) {
+    std::atomic<int> next{0};
+    std::exception_ptr err;
+    std::mutex mu;
+    std::vector<std::thread> t;
+    for (int w = 0; w < std::min(n, threads); ++w)
+        t.emplace_back([&, w] {
+            try {
+                for (int i; (i = next++) < n;) f(w, i);
+            } catch (...) {
+                std::lock_guard lk(mu);
+                err = std::current_exception();
+                next = n;
+            }
+        });
+    for (auto& x : t) x.join();
+    if (err) std::rethrow_exception(err);
+}
+
+// The five slices of an expert's 18 tiles: three cards hold 4, two hold 3. Card 4 has no attention weights, so it holds
+// 4 in most experts.
+std::array<int, 6> tile_cuts(int layer, int e) {
+    int three[2];
+    const int n = layer * 385 + e;
+    const double x = std::fmod(n * 0.6180339887498949, 1.0);
+    if (x < 0.30) {
+        three[0] = n & 3, three[1] = 4;
+    } else {
+        static const int pr[6][2] = {{0, 1}, {2, 3}, {0, 2}, {1, 3}, {0, 3}, {1, 2}};
+        three[0] = pr[n % 6][0], three[1] = pr[n % 6][1];
+    }
+    std::array<int, 6> cut{};
+    for (int c = 0; c < NC; ++c) cut[c + 1] = cut[c] + (c == three[0] || c == three[1] ? 3 : 4);
+    return cut;
+}
+
+}  // namespace
+
+struct DeepseekV41Tp5::Impl {
+    struct Lin { uint64_t w = 0, suh = 0, svh = 0; int bits = 0, tile_words = 0; explicit operator bool() const { return w != 0; } };
+    struct Kv { uint64_t win = 0; };
+    struct Src { void *kc = nullptr, *ks = nullptr, *ic = nullptr, *is = nullptr, *raw = nullptr; };
+    struct LayerCard {
+        void *nwa, *nwf, *fna, *fnf, *sba, *sbf, *gate, *bias, *tab, *jobs = nullptr;
+        void *qn = nullptr, *kn = nullptr, *sink = nullptr, *win = nullptr, *cn = nullptr, *cwb = nullptr, *cgb = nullptr;
+        void *iwp = nullptr, *iwk = nullptr, *ikn = nullptr, *wqk = nullptr;
+        Lin wqa, wqb, wkv, woa[2], wob, ckv, cgate, iwqb, eg;
+        void* map[6] = {};      // work-group lists: 0 engram, 1 wq_a + kv, 2 wq_b, 3 wo_a, 4 wo_b, 5 kv of the DSpark context
+        int nmap[6] = {};
+        Src src;
+    };
+    struct CardBuf {
+        void *st, *h, *xa, *x2, *mp, *mixa, *mixf, *one, *box, *err, *qa, *kv, *ckv, *cg, *q, *qi, *iw, *a1, *ml, *o, *wa, *wo, *rs, *grp, *A, *act,
+            *dn, *lat, *topk, *score, *keep, *bk, *er, *eo, *eg, *lo, *tap, *mo, *mx, *mx2, *mw2, *cw;
+        void *hjobs, *hmap, *hmap2 = nullptr, *mpmap = nullptr;       // head, DSpark's head, DSpark's context projection
+        int nhmap, nmpmap = 0;
+        float *hlog, *hmk;
+        void* tail = nullptr;
+        size_t tail_left = 0;
+    };
+
+    Tp5Options opt;
+    SafetensorsStore st, est;
+    std::unique_ptr<Rt> rt;
+    std::array<std::array<LayerCard, NC>, NL + NM> L{};      // the DSpark layers follow the model's
+    std::array<CardBuf, NC> B{};
+    std::array<std::mutex, NC> up;
+    DsEngramHash hash;
+    std::unique_ptr<DsEngramStore> store;
+    const uint8_t* embed = nullptr;
+    Step* hst = nullptr;
+    uint16_t* hemb = nullptr;
+    uint8_t *hcod[2] = {}, *hsca[2] = {};
+    std::vector<int64_t> erows;
+    std::array<float, 32> fm{}, fc{};
+    std::array<std::array<std::unique_ptr<Rec>, NC>, SM + 1> rec;
+    std::array<std::unique_ptr<Rec>, NC> draft;
+    std::array<std::array<std::unique_ptr<Rec>, NC>, BLOCK> markov;
+    Lin head[NC];
+    void* fnorm[NC];
+    uint16_t *hdemb = nullptr, *hmemb = nullptr;
+    Step* hdst = nullptr;
+    float* hconf = nullptr;
+    const uint8_t* mk_embed = nullptr;
+    std::vector<float> conf_w;
+    bool dspark = false;
+    void* mnorm[NC];
+    int last_S = 0;
+    int cap = 0;
+
+    // ---- memory ----------------------------------------------------------------------------------------------------
+    void* small(int c, size_t bytes) {        // 64-byte aligned pieces of 16 MiB blocks
+        std::lock_guard lk(up[c]);
+        bytes = (bytes + 127) & ~size_t(63);
+        if (bytes > (8u << 20)) return rt->dev(c, bytes);
+        auto& b = B[c];
+        if (b.tail_left < bytes) b.tail = rt->dev(c, b.tail_left = 16u << 20);
+        void* p = b.tail;
+        b.tail = (char*)b.tail + bytes;
+        b.tail_left -= bytes;
+        return p;
+    }
+    void put(int c, void* d, const void* s, size_t n) { std::lock_guard lk(up[c]); rt->put(c, d, s, n); }
+    void* put_new(int c, const void* s, size_t n) { void* p = small(c, n); put(c, p, s, n); return p; }
+    void* zeros(int c, size_t n) { void* p = small(c, n); std::lock_guard lk(up[c]); rt->fill(c, p, 0, (n + 3) & ~size_t(3)); return p; }
+
+    const TensorView& want(const std::string& n, const char* dt) {
+        const auto& t = st.get(n);
+        if (t.dtype != dt) throw std::runtime_error("tp5: " + n + " is " + t.dtype + ", expected " + dt);
+        return t;
+    }
+    void* all(int c, const std::string& n, const char* dt) { const auto& t = want(n, dt); return put_new(c, t.data, t.nbytes); }
+
+    // tiles [n0, n0 + nl) / 128 of a projection with the input slice [k0, k0 + kl): per tile contiguous along K
+    std::vector<uint32_t> pack(const std::string& p, int k0, int kl, int n0, int nl, int& bits) {
+        const auto& t = st.get(p + ".trellis");
+        const int K = (int)t.shape[0] * 16, N = (int)t.shape[1] * 16;
+        bits = (int)t.shape[2] / 8;
+        const size_t tw = exl3_supertile_words(kl, 128, bits);
+        std::vector<uint32_t> w(tw * (nl / 128));
+        const int b = bits;
+        parallel(nl / 128, 16, [&](int, int i) { exl3_pack_supertile_slice_into((const uint16_t*)t.data, K, N, b, k0, kl, n0 + i * 128, 128, w.data() + tw * i); });
+        return w;
+    }
+    Lin lin(const std::string& p, int k0, int kl, int n0, int nl, std::initializer_list<int> cards, std::array<Lin, NC>* each = nullptr) {
+        Lin r;
+        const auto w = pack(p, k0, kl, n0, nl, r.bits);
+        r.tile_words = (int)exl3_supertile_words(kl, 128, r.bits);
+        const auto &su = want(p + ".suh", "F16"), &sv = want(p + ".svh", "F16");
+        for (int c : cards) {
+            r.w = (uint64_t)put_new(c, w.data(), w.size() * 4);
+            r.suh = (uint64_t)put_new(c, su.data + k0 * 2, (size_t)kl * 2);
+            r.svh = (uint64_t)put_new(c, sv.data + n0 * 2, (size_t)nl * 2);
+            if (each) (*each)[c] = r;
+        }
+        return r;
+    }
+    // [N][K] bf16 -> [N / 16][K / 2][16] pairs
+    std::vector<uint32_t> vnni(const std::string& n, int N, int K) {
+        const auto& t = want(n, "BF16");
+        if (t.shape != std::vector<int64_t>{N, K}) throw std::runtime_error("tp5: shape of " + n);
+        const uint16_t* s = (const uint16_t*)t.data;
+        std::vector<uint32_t> o((size_t)N * K / 2);
+        for (int g = 0; g < N / 16; ++g)
+            for (int k = 0; k < K / 2; ++k)
+                for (int j = 0; j < 16; ++j) {
+                    const uint16_t* r = s + (size_t)(g * 16 + j) * K + 2 * k;
+                    o[((size_t)g * (K / 2) + k) * 16 + j] = r[0] | ((uint32_t)r[1] << 16);
+                }
+        return o;
+    }
+
+    // ---- experts -----------------------------------------------------------------------------------------------------
+    void load_experts(int l, const std::string& pref, int n_exp, const std::string& shared, void** tabs, uint8_t* const* stage) {
+        struct Meta { int b13, b2; std::array<int, 6> cut; };
+        std::vector<Meta> m(n_exp + 1);
+        std::vector<std::array<Exp, NC>> tab(n_exp + 1);
+        std::array<size_t, NC> need{};
+        auto name = [&](int e) { return e < n_exp ? pref + std::to_string(e) : shared; };
+        for (int e = 0; e <= n_exp; ++e) {
+            const std::string p = name(e);
+            const auto &t1 = st.get(p + ".w1.trellis"), &t3 = st.get(p + ".w3.trellis"), &t2 = st.get(p + ".w2.trellis");
+            m[e] = {(int)t1.shape[2] / 8, (int)t2.shape[2] / 8, tile_cuts(l, e)};
+            if (t3.shape != t1.shape || t1.shape[0] != H / 16 || t1.shape[1] != I / 16 || t2.shape[0] != I / 16 || t2.shape[1] != H / 16)
+                throw std::runtime_error("tp5: unexpected expert shape at " + p);
+            for (int c = 0; c < NC; ++c) {
+                const int nt = m[e].cut[c + 1] - m[e].cut[c];
+                Exp& x = tab[e][c];
+                x.b13 = (uint16_t)m[e].b13, x.b2 = (uint16_t)m[e].b2, x.nt = (uint16_t)nt, x.t0 = (uint16_t)m[e].cut[c];
+                x.w13 = need[c], need[c] += (size_t)nt * 2 * exl3_supertile_words(H, 128, m[e].b13) * 4;
+                x.w2 = need[c], need[c] += (size_t)40 * exl3_supertile_words(nt * 128, 128, m[e].b2) * 4;
+                x.vec = need[c], need[c] += ((size_t)(3 * H + 3 * nt * 128) * 2 + 63) & ~size_t(63);
+            }
+        }
+        std::array<uint64_t, NC> base{};
+        for (int c = 0; c < NC; ++c) base[c] = (uint64_t)rt->dev(c, need[c]);
+        parallel(n_exp + 1, kLoadThreads, [&](int w, int e) {
+            const std::string p = name(e);
+            const uint16_t* t1 = (const uint16_t*)st.get(p + ".w1.trellis").data;
+            const uint16_t* t3 = (const uint16_t*)st.get(p + ".w3.trellis").data;
+            const uint16_t* t2 = (const uint16_t*)st.get(p + ".w2.trellis").data;
+            const uint8_t* v[6];
+            int i = 0;
+            for (const char* s : {".w1.suh", ".w3.suh", ".w2.svh", ".w1.svh", ".w3.svh", ".w2.suh"}) v[i++] = want(p + s, "F16").data;
+            for (int c = 0; c < NC; ++c) {
+                Exp& x = tab[e][c];
+                const int nt = x.nt, t0 = x.t0;
+                const size_t w1 = exl3_supertile_words(H, 128, x.b13), w2 = exl3_supertile_words(nt * 128, 128, x.b2);
+                uint32_t* o = (uint32_t*)stage[w];
+                for (int t = 0; t < nt; ++t) {
+                    exl3_pack_supertile_slice_into(t1, H, I, x.b13, 0, H, (t0 + t) * 128, 128, o), o += w1;
+                    exl3_pack_supertile_slice_into(t3, H, I, x.b13, 0, H, (t0 + t) * 128, 128, o), o += w1;
+                }
+                for (int t = 0; t < 40; ++t) exl3_pack_supertile_slice_into(t2, I, H, x.b2, t0 * 128, nt * 128, t * 128, 128, o), o += w2;
+                uint8_t* q = (uint8_t*)o;
+                for (int k = 0; k < 3; ++k) std::memcpy(q, v[k], H * 2), q += H * 2;
+                for (int k = 3; k < 6; ++k) std::memcpy(q, v[k] + t0 * 256, (size_t)nt * 256), q += nt * 256;
+                put(c, (void*)(base[c] + x.w13), stage[w], (size_t)(q - stage[w]));
+                x.w13 += base[c], x.w2 += base[c], x.vec += base[c];
+            }
+        });
+        for (int c = 0; c < NC; ++c) {
+            std::vector<Exp> t(n_exp + 1);
+            for (int e = 0; e <= n_exp; ++e) t[e] = tab[e][c];
+            tabs[c] = put_new(c, t.data(), t.size() * sizeof(Exp));
+        }
+    }
+    static constexpr int kLoadThreads = 20;
+
+    // One block per card: the window ring of every layer, then the pending pair halves of the compressors (layers 2, 8, 14, 20).
+    static constexpr size_t kWinBytes = (size_t)(NL + NM) * WIN_RING * 1024, kRawBytes = 2 * 16 * 512 * 4, kRings = kWinBytes + 4 * kRawBytes;
+    void* rings[NC] = {};
+    void* scale_base(int c, const std::string& p) {
+        float v[32] = {};
+        std::memcpy(v, want(p + "_scale", "F32").data, 12);
+        std::memcpy(v + 8, want(p + "_base", "F32").data, 96);
+        return put_new(c, v, sizeof v);
+    }
+
+    void load_layer(int l, uint8_t* const* stage) {
+        const std::string p = l < NL ? "layers." + std::to_string(l) + "." : "mtp." + std::to_string(l - NL) + ".", a = p + "attn.";
+        const int ne = l < NL ? E : ME;
+        const auto g = vnni(p + "ffn.gate.weight", ne, H);
+        for (int c = 0; c < NC; ++c) {
+            auto& y = L[l][c];
+            y.nwa = all(c, p + "attn_norm.weight", "BF16");
+            y.nwf = all(c, p + "ffn_norm.weight", "BF16");
+            y.fna = all(c, p + "hc_attn_fn", "F32");
+            y.fnf = all(c, p + "hc_ffn_fn", "F32");
+            y.sba = scale_base(c, p + "hc_attn");
+            y.sbf = scale_base(c, p + "hc_ffn");
+            y.gate = put_new(c, g.data(), g.size() * 4);
+            y.bias = all(c, p + "ffn.gate.bias", "F32");
+        }
+        std::array<Lin, NC> t;
+        lin(a + "wq_a", 0, H, 0, QL, {0, 1, 2, 3}, &t);
+        for (int c = 0; c < 4; ++c) L[l][c].wqa = t[c];
+        lin(a + "wkv", 0, H, 0, HD, {0, 1, 2, 3}, &t);
+        for (int c = 0; c < 4; ++c) L[l][c].wkv = t[c];
+        const bool src = kv_src(l), ix = idx_src(l);
+        if (src)
+            for (const char* w : {"wkv", "wgate"}) {
+                const bool gate = w[1] == 'g';
+                if (gate && ratio_of(l) == 1) continue;
+                const std::string n = a + "compressor." + w;
+                if (st.has(n + ".trellis")) {
+                    lin(n, 0, H, 0, HD, {0, 1, 2, 3}, &t);
+                    for (int c = 0; c < 4; ++c) (gate ? L[l][c].cgate : L[l][c].ckv) = t[c];
+                } else {
+                    const auto v = vnni(n + ".weight", HD, H);
+                    for (int c = 0; c < 4; ++c) (gate ? L[l][c].cgb : L[l][c].cwb) = put_new(c, v.data(), v.size() * 4);
+                }
+            }
+        if (ix) {
+            lin(a + "indexer.wq_b", 0, QL, 0, 4096, {0, 1, 2, 3}, &t);
+            const auto v = vnni(a + "indexer.weights_proj.weight", 32, H);
+            for (int c = 0; c < 4; ++c) L[l][c].iwqb = t[c], L[l][c].iwp = put_new(c, v.data(), v.size() * 4);
+        }
+        for (int c = 0; c < 4; ++c) {
+            auto& y = L[l][c];
+            y.qn = all(c, a + "q_norm.weight", "BF16");
+            y.kn = all(c, a + "kv_norm.weight", "BF16");
+            y.sink = put_new(c, want(a + "attn_sink", "F32").data + c * 64, 64);
+            y.win = (char*)rings[c] + (size_t)l * WIN_RING * 1024;
+            y.wqb = lin(a + "wq_b", 0, QL, c * 8192, 8192, {c});
+            for (int g2 = 0; g2 < 2; ++g2) y.woa[g2] = lin(a + "wo_a.slice." + std::to_string(2 * c + g2), 0, 4096, 0, OL, {c});
+            y.wob = lin(a + "wo_b", c * 2048, 2048, 0, H, {c});
+            if (src) {
+                y.cn = all(c, a + "compressor.norm.weight", "BF16");
+                y.iwk = all(c, a + "indexer.wk.weight", "BF16");
+                y.ikn = all(c, a + "indexer.k_norm.weight", "BF16");
+                const size_t n = (size_t)opt.max_seq_len / ratio_of(l) + 128;
+                y.src = {rt->dev(c, n * 256), rt->dev(c, n * 32), rt->dev(c, n * 64), rt->dev(c, n * 4), (char*)rings[c] + kWinBytes + (size_t)(l / 6) * kRawBytes};
+                for (void* q : {y.src.kc, y.src.ks, y.src.ic, y.src.is}) rt->fill(c, q, 0, n * (q == y.src.kc ? 256 : q == y.src.ks ? 32 : q == y.src.ic ? 64 : 4));
+            }
+        }
+        if (engram_of(l) >= 0) {
+            const auto &qw = want(p + "engram.q_weight", "BF16"), &kw = want(p + "engram.k_weight", "BF16");
+            for (int c = 0; c < NC; ++c) {
+                L[l][c].eg = lin(p + "engram.wkv", 0, 6144, c * H, H, {c});
+                if (c == 4) continue;
+                std::vector<float> w(H);
+                for (int i = 0; i < H; ++i) {
+                    uint32_t x = (uint32_t)((const uint16_t*)qw.data)[c * H + i] << 16, z = (uint32_t)((const uint16_t*)kw.data)[c * H + i] << 16;
+                    float fx, fz;
+                    std::memcpy(&fx, &x, 4), std::memcpy(&fz, &z, 4);
+                    w[i] = fx * fz;
+                }
+                L[l][c].wqk = put_new(c, w.data(), H * 4);
+            }
+        }
+        void* tabs[NC];
+        load_experts(l, p + "ffn.experts.", ne, p + "ffn.shared_experts", tabs, stage);
+        for (int c = 0; c < NC; ++c) L[l][c].tab = tabs[c];
+    }
+
+    // ---- buffers, jobs, recording ------------------------------------------------------------------------------------
+    void alloc_buffers() {
+        cap = opt.max_seq_len + 128;
+        for (int c = 0; c < 4; ++c) rings[c] = rt->dev(c, kRings), rt->fill(c, rings[c], 0, kRings);
+        hst = (Step*)rt->host(sizeof(Step));
+        hemb = (uint16_t*)rt->host(SM * H * 2);
+        hdst = (Step*)rt->host(sizeof(Step)), hdemb = (uint16_t*)rt->host(BLOCK * H * 2), hmemb = (uint16_t*)rt->host(BLOCK * MR * 2), hconf = (float*)rt->host(64);
+        for (int i = 0; i < 2; ++i) hcod[i] = (uint8_t*)rt->host(SM * 24 * 256), hsca[i] = (uint8_t*)rt->host(SM * 24 * 8);
+        for (int c = 0; c < NC; ++c) {
+            auto& b = B[c];
+            auto f = [&](size_t n) { return zeros(c, n * 4); };
+            b.st = zeros(c, sizeof(Step));
+            b.h = zeros(c, SM * HC * H * 2), b.xa = zeros(c, SM * H * 2), b.x2 = f(SM * 64);
+            b.mp = f(SM * 40 * 32), b.mixa = f(SM * 32), b.mixf = f(SM * 32);
+            float one[SM * 32] = {};
+            for (int r = 0; r < SM; ++r) one[r * 32] = 1.0f;
+            b.one = put_new(c, one, sizeof one);
+            const size_t box = (size_t)3 * NC * SM * 40 * 256;
+            b.box = rt->mailbox(c, box);
+            rt->fill(c, b.box, 0xFFFFFFFFu, box);
+            b.err = rt->host(64);
+            b.rs = f(SM * 512), b.grp = zeros(c, sizeof(Grp)), b.A = zeros(c, (size_t)72 * 2 * H * 2), b.act = zeros(c, 72 * 512 * 2);
+            b.dn = f((size_t)8 * SM * H), b.er = zeros(c, SM * 6144 * 2), b.eo = f((size_t)6 * SM * H), b.eg = f(SM);
+            b.lo = f((size_t)4 * SM * VS), b.hlog = (float*)rt->host((size_t)SM * VS * 4), b.hmk = (float*)rt->host((size_t)VS * 4);
+            b.tap = zeros(c, SM * 3 * H * 2), b.mo = f((size_t)3 * SM * H), b.mx = zeros(c, SM * H * 2), b.mx2 = f(SM * 64);
+            if (c == 4) continue;
+            b.qa = f(4 * SM * QL), b.kv = f(4 * SM * HD), b.ckv = f(4 * SM * HD), b.cg = f(4 * SM * HD);
+            b.q = zeros(c, SM * 8192 * 2), b.qi = zeros(c, SM * 4096 * 2), b.iw = f(SM * 512);
+            b.a1 = f((size_t)10 * SM * 8192), b.ml = f(10 * SM * 32), b.o = zeros(c, SM * 8192 * 2);
+            b.wa = f((size_t)4 * SM * 2048), b.wo = f((size_t)2 * SM * H), b.lat = zeros(c, SM * 512 * 2), b.topk = f(SM * 512);
+            b.score = zeros(c, (size_t)SM * cap * 2), b.keep = zeros(c, (size_t)SM * cap / 8), b.bk = zeros(c, (size_t)SM * cap / 8 * 2);
+        }
+    }
+    struct JobList {
+        std::vector<Job> jobs;
+        std::vector<uint32_t> map;
+        void add(const Job& j, int tiles, int kparts) {
+            const uint32_t id = (uint32_t)jobs.size();
+            jobs.push_back(j);
+            for (int k = 0; k < kparts; ++k)
+                for (int t = 0; t < tiles; ++t) map.push_back(id << 24 | (uint32_t)t << 8 | (uint32_t)k);
+        }
+    };
+    static Job job(const Lin& w, const void* in, int mode, int kb, void* out, int out_stride, int in_stride) {
+        Job j;
+        j.w = w.w, j.suh = w.suh, j.svh = w.svh, j.bits = w.bits, j.tile_words = w.tile_words;
+        j.in = (uint64_t)in, j.in_mode = mode, j.kb = kb, j.in_stride = in_stride;
+        j.out = (uint64_t)out, j.out_stride = out_stride, j.part_out = SM * out_stride;
+        return j;
+    }
+    void make_jobs(int l, int c) {
+        auto& y = L[l][c];
+        auto& b = B[c];
+        JobList j;
+        auto seal = [&](int k) { y.nmap[k] = (int)j.map.size(); if (!j.map.empty()) y.map[k] = put_new(c, j.map.data(), j.map.size() * 4); j.map.clear(); };
+        if (y.eg) j.add(job(y.eg, b.er, 1, 8, b.eo, H, 6144), 40, 6);
+        seal(0);
+        if (c < 4) {
+            auto from_x = [&](const Lin& w, void* out, int n) {
+                Job q = job(w, b.xa, 1, 10, out, n, H);
+                q.nw = (uint64_t)y.nwa, q.x2 = (uint64_t)b.x2;
+                j.add(q, n / 128, 4);
+            };
+            from_x(y.wqa, b.qa, QL);
+            from_x(y.wkv, b.kv, HD);
+            if (y.ckv) from_x(y.ckv, b.ckv, HD);
+            if (y.cgate) from_x(y.cgate, b.cg, HD);
+            seal(1);
+            const uint64_t cs = (uint64_t)b.st + (ratio_of(l) ? offsetof(Step, csc) : offsetof(Step, csm));
+            auto from_q = [&](const Lin& w, void* out, int n, int post) {
+                Job q = job(w, b.qa, 3, 10, out, 0, QL);
+                q.P = 4, q.part_stride = SM * QL, q.nw = (uint64_t)y.qn, q.post = post, q.cs = cs;
+                j.add(q, n / 128, 1);
+            };
+            from_q(y.wqb, b.q, 8192, 1);
+            if (y.iwqb) from_q(y.iwqb, b.qi, 4096, 2);
+            seal(2);
+            for (int g = 0; g < 2; ++g) j.add(job(y.woa[g], (uint16_t*)b.o + g * 4096, 1, 8, (float*)b.wa + g * OL, 2048, 8192), 8, 4);
+            seal(3);
+            Job q = job(y.wob, b.wa, 2, 8, b.wo, H, 2048);
+            q.P = 4, q.part_stride = SM * 2048;
+            j.add(q, 40, 2);
+            seal(4);
+            if (l >= NL) {
+                Job k = job(y.wkv, b.mx, 1, 10, b.kv, HD, H);
+                k.nw = (uint64_t)mnorm[c], k.x2 = (uint64_t)b.mx2;
+                j.add(k, 4, 4);
+                seal(5);
+            }
+        }
+        if (!j.jobs.empty()) y.jobs = put_new(c, j.jobs.data(), j.jobs.size() * sizeof(Job));
+    }
+    // One layer (model or DSpark) of S rows into r. pm: the mix whose "pre" made the current input.
+    struct Pass { int S, par = 0; void* pm; Src src; void* box[5]; };
+    void* cs_at(int c, size_t off) { return (char*)B[c].st + off; }
+    void sum(Rec& r, Pass& q, int c, void* part, int P, int mute, void* mix) {
+        auto& b = B[c];
+        r.run("tp5_sum", 5u * q.S, 1, 1, part, P, (int)(SM * H), q.S, c, mute, q.par, q.box[0], q.box[1], q.box[2], q.box[3], q.box[4], b.err, b.h, mix, b.xa, b.x2);
+        q.par ^= 1;
+        r.barrier();
+    }
+    void layer(Rec& r, Pass& q, int l, int c) {
+        auto& b = B[c];
+        auto& y = L[l][c];
+        const int S = q.S, li = engram_of(l), ra = ratio_of(l);
+        const uint32_t s = (uint32_t)S;
+        Src& src = q.src;
+        const bool mtp = l >= NL;
+        void* cs = cs_at(c, ra ? offsetof(Step, csc) : offsetof(Step, csm));                 // the rows' positions
+        void* csg = cs_at(c, ra == 2 ? offsetof(Step, csl) : offsetof(Step, csc));             // first position of their groups
+        if (li >= 0) {
+            r.run("tp5_eg_rows", 24 * s, 1, 1, hcod[li], hsca[li], b.er);
+            r.barrier();
+            r.run("tp5_lin", (uint32_t)y.nmap[0], 1, 1, y.jobs, y.map[0], S, kNormEps);
+            r.barrier();
+            if (c < 4) {
+                r.run("tp5_eg_gate", s, 1, 1, b.h, b.eo, 6, (int)(SM * H), y.wqk, b.eg, c, kNormEps);
+                r.barrier();
+            }
+            r.run("tp5_eg_inject", 5 * s, 1, 1, b.eo, 6, (int)(SM * H), b.eg, S, c, q.par, q.box[0], q.box[1], q.box[2], q.box[3], q.box[4], b.err, b.h, q.pm, b.xa, b.x2);
+            q.par ^= 1;
+            r.barrier();
+        }
+        // attention
+        if (c < 4) {
+            r.run("tp5_lin", (uint32_t)y.nmap[1], 1, 1, y.jobs, y.map[1], S, kNormEps);
+            if (y.cwb) r.run("tp5_route_score", HD / 16, 1, 1, b.xa, b.x2, y.nwa, y.cwb, b.ckv, S, 2, kNormEps);
+            if (y.cgb) r.run("tp5_route_score", HD / 16, 1, 1, b.xa, b.x2, y.nwa, y.cgb, b.cg, S, 2, kNormEps);
+            if (y.iwp) r.run("tp5_route_score", 2, 1, 1, b.xa, b.x2, y.nwa, y.iwp, b.iw, S, 1, kNormEps);
+        }
+        if (dspark && l >= NL - NM && l < NL) r.run("tp5_tap", 5 * s, 1, 1, b.h, b.tap, l - (NL - NM), S);
+        r.run("tp5_mix1", 40, 1, 1, b.h, y.fna, b.mp, S);
+        r.barrier();
+        if (c < 4) {
+            r.run("tp5_lin", (uint32_t)y.nmap[2], 1, 1, y.jobs, y.map[2], S, kNormEps);
+            r.run("tp5_kvwin", s, 1, 1, b.kv, 4, (int)(SM * HD), y.kn, b.st, cs, y.win, 0, WIN_RING - 1, kNormEps);
+            if (y.src.kc) {
+                src = y.src;
+                r.run("tp5_latent", s, 1, 1, b.ckv, y.cwb ? 1 : 4, b.cg, y.cgb ? 1 : 4, (int)(SM * HD), y.cn, b.st, csg, ra, src.raw, b.lat, src.kc, src.ks, kNormEps);
+            }
+        }
+        r.run("tp5_mix2", s, 1, 1, b.mp, y.sba, b.mixa, kNormEps, kHcEps, kSinkhorn);
+        r.barrier();
+        if (c < 4) {
+            if (y.src.kc) {
+                r.run("tp5_ixkey", s, 1, 1, b.lat, y.iwk, y.ikn, b.st, csg, ra, src.ic, src.is, kNormEps);
+                r.barrier();
+            }
+            if (y.iwp) {
+                const float ws = (float)(std::pow(128.0, -0.5) * std::pow(32.0, -0.5));
+                r.run("tp5_ixscore", 32, 1, 1, b.qi, b.iw, src.ic, src.is, b.st, ra, 0, S, cap, ws, b.score);
+                r.barrier();
+                if (l == 20) {
+                    r.run("tp5_ixblocks", 16, s, 1, b.score, b.st, ra, 0, cap, b.bk);
+                    r.barrier();
+                    r.run("tp5_ixselect", s, 1, 1, b.bk, b.keep, b.st, ra, 0, cap, 2048, 2, b.topk);
+                    r.barrier();
+                }
+                r.run("tp5_ixselect", s, 1, 1, b.score, b.keep, b.st, ra, 0, cap, 512, l > 20 ? 1 : 0, b.topk);
+                r.barrier();
+            }
+            const int nwin = mtp ? 3 : 2, nseg = ra ? 10 : nwin;
+            r.run("tp5_attn1", (uint32_t)nseg, s, 1, b.q, y.win, src.kc, src.ks, b.topk, b.st, nwin, b.a1, b.ml);
+            r.barrier();
+            r.run("tp5_attn2", 8, s, 1, b.a1, b.ml, y.sink, cs, nseg, b.o);
+            r.barrier();
+            r.run("tp5_lin", (uint32_t)y.nmap[3], 1, 1, y.jobs, y.map[3], S, kNormEps);
+            r.barrier();
+            r.run("tp5_lin", (uint32_t)y.nmap[4], 1, 1, y.jobs, y.map[4], S, kNormEps);
+            r.barrier();
+        }
+        sum(r, q, c, c < 4 ? b.wo : b.dn, 2, 1, b.mixa);
+        // experts
+        const int ne = mtp ? ME : E, tk = mtp ? MTOPK : TOPK;
+        r.run("tp5_route_score", (uint32_t)ne / 16, 1, 1, b.xa, b.x2, y.nwf, y.gate, b.rs, S, 0, kNormEps);
+        r.run("tp5_mix1", 40, 1, 1, b.h, y.fnf, b.mp, S);
+        r.barrier();
+        r.run("tp5_route_pick", 1, 1, 1, b.rs, y.bias, b.grp, S, ne, tk, 1.5f);
+        r.run("tp5_mix2", s, 1, 1, b.mp, y.sbf, b.mixf, kNormEps, kHcEps, kSinkhorn);
+        r.barrier();
+        r.run("tp5_rot", 10, (uint32_t)(tk + 1) * s, 1, b.xa, b.x2, y.nwf, b.grp, y.tab, b.A, kNormEps);
+        r.barrier();
+        r.run("tp5_gu", 1, 4, 1 + (uint32_t)tk * s, b.grp, y.tab, b.A, b.act);
+        r.barrier();
+        r.run("tp5_down", 40, 8, 1, b.grp, y.tab, b.act, b.dn, S);
+        r.barrier();
+        sum(r, q, c, b.dn, 8, 0, b.mixf);
+        q.pm = b.mixf;
+    }
+    Pass pass(int S, int c) {
+        Pass q{S, 0, B[c].one, {}, {}};
+        for (int o = 0; o < NC; ++o) q.box[o] = B[o].box;
+        return q;
+    }
+    // The rows' DSpark context: projected taps, summed over the cards, into the window of every draft layer.
+    void draft_context(Rec& r, Pass& q, int c) {
+        auto& b = B[c];
+        const uint32_t s = (uint32_t)q.S;
+        r.run("tp5_sum_row", 5 * s, 1, 1, b.mo, 3, (int)(SM * H), q.S, c, 2, q.box[0], q.box[1], q.box[2], q.box[3], q.box[4], b.err, b.mx, b.mx2);
+        r.barrier();
+        for (int m = NL; m < NL + NM && c < 4; ++m) {
+            auto& y = L[m][c];
+            r.run("tp5_lin", (uint32_t)y.nmap[5], 1, 1, y.jobs, y.map[5], q.S, kNormEps);
+            r.barrier();
+            r.run("tp5_kvwin", s, 1, 1, b.kv, 4, (int)(SM * HD), y.kn, b.st, cs_at(c, offsetof(Step, csm)), y.win, 0, WIN_RING - 1, kNormEps);
+            r.barrier();
+        }
+    }
+    struct Pre;
+    std::unique_ptr<Pre> pre;
+    std::array<std::unique_ptr<Rec>, NC> ingest;
+    void pre_alloc();
+    void pre_prepare(int set, const int32_t* tok, int pos0, int n, int end);
+    void pre_plan(int n);
+    void pre_run(int set, int c, int end);
+    bool prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort);
+    void record(int S) {
+        for (int c = 0; c < NC; ++c) {
+            auto& b = B[c];
+            rec[S][c] = std::make_unique<Rec>(*rt, c, opt.timed);
+            Rec& r = *rec[S][c];
+            const uint32_t s = (uint32_t)S;
+            Pass q = pass(S, c);
+            r.run("tp5_begin", 5 * s, 1, 1, hst, b.st, hemb, b.h, b.xa, b.x2, S);
+            r.barrier();
+            for (int l = 0; l < opt.layers; ++l) layer(r, q, l, c);
+            r.run("tp5_lin", (uint32_t)b.nhmap, 1, 1, b.hjobs, b.hmap, S, kNormEps);
+            if (dspark) r.run("tp5_lin", (uint32_t)b.nmpmap, 1, 1, b.hjobs, b.mpmap, S, kNormEps);
+            r.barrier();
+            r.run("tp5_head_sum", VS / 128, s, 1, b.lo, 4, (int)(SM * VS), VS, b.hlog);
+            if (dspark) draft_context(r, q, c);      // after the head's launch: both only read what the barrier above covers
+            r.barrier();
+            r.close();
+        }
+    }
+    void record_draft() {
+        for (int c = 0; c < NC; ++c) {
+            auto& b = B[c];
+            draft[c] = std::make_unique<Rec>(*rt, c, opt.timed);
+            Rec& r = *draft[c];
+            Pass q = pass(BLOCK, c);
+            r.run("tp5_begin", 5 * BLOCK, 1, 1, hdst, b.st, hdemb, b.h, b.xa, b.x2, BLOCK);
+            r.barrier();
+            for (int m = 0; m < NM; ++m) layer(r, q, NL + m, c);
+            r.run("tp5_lin", (uint32_t)b.nhmap, 1, 1, b.hjobs, b.hmap2, BLOCK, kNormEps);
+            if (c == 0) r.run("tp5_conf", BLOCK, 1, 1, b.xa, b.cw, hconf);
+            r.barrier();
+            r.close();
+            for (int i = 0; i < BLOCK; ++i) {
+                markov[i][c] = std::make_unique<Rec>(*rt, c);
+                markov[i][c]->run("tp5_markov", (VS + 255) / 256, 1, 1, b.lo, 4, (int)(SM * VS), VS, i, hmemb + i * MR, b.mw2, b.hmk);
+                markov[i][c]->barrier();
+                markov[i][c]->close();
+            }
+        }
+    }
+
+    void load(const std::string& dir) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto say = [&](const std::string& s) {
+            std::fprintf(stderr, "[tp5] %6.1f s  %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), s.c_str());
+        };
+        st.open_dir(dir);
+        rt = std::make_unique<Rt>(NC);
+        rt->load_module(opt.kernel_dir + "/dsv41_tp5_bmg_g31.bin");
+        rt->load_module(opt.kernel_dir + "/dsv41_tp5_pre_bmg_g31.bin");
+        say("kernels ready");
+        alloc_buffers();
+        std::vector<uint8_t*> stage(kLoadThreads);
+        for (auto& p : stage) p = (uint8_t*)rt->host(16u << 20);
+        for (int l = 0; l < opt.layers; ++l) {
+            load_layer(l, stage.data());
+            st.drop_pages_prefix("layers." + std::to_string(l) + ".");
+            for (int c = 0; c < NC; ++c) make_jobs(l, c);
+            if (l % 5 == 4 || l + 1 == opt.layers) say("layer " + std::to_string(l) + " on the cards");
+        }
+        dspark = opt.dspark && opt.layers == NL && st.has("mtp.0.main_proj.trellis");
+        std::array<Lin, NC> mproj;
+        void* mout[NC] = {};
+        if (dspark) {
+            for (int c = 0; c < NC; ++c) {
+                mnorm[c] = all(c, "mtp.0.main_norm.weight", "BF16");
+                mout[c] = all(c, "mtp.2.norm.weight", "BF16");
+                mproj[c] = lin("mtp.0.main_proj", c * 3072, 3072, 0, H, {c});
+            }
+            for (int m = NL; m < NL + NM; ++m) {
+                load_layer(m, stage.data());
+                for (int c = 0; c < NC; ++c) make_jobs(m, c);
+            }
+            const std::string h = "mtp.2.markov_head.";
+            const bool alt = st.has(h + "markov_w1.weight");
+            mk_embed = want(h + (alt ? "markov_w1.weight" : "embed.weight"), "BF16").data;
+            const auto w2 = vnni(h + (alt ? "markov_w2.weight" : "head.weight"), V, MR);
+            for (int c = 0; c < NC; ++c) B[c].mw2 = put_new(c, w2.data() + (size_t)c * VS * MR / 2, (size_t)VS * MR * 2);
+            const auto& cf = st.get("mtp.2.confidence_head.proj.weight");
+            conf_w.resize(H + MR);
+            for (int i = 0; i < H + MR; ++i) {
+                if (cf.dtype == "F32") { std::memcpy(&conf_w[i], cf.data + 4 * i, 4); continue; }
+                if (cf.dtype != "BF16") throw std::runtime_error("tp5: confidence head is " + cf.dtype);
+                const uint32_t u = (uint32_t)((const uint16_t*)cf.data)[i] << 16;
+                std::memcpy(&conf_w[i], &u, 4);
+            }
+            B[0].cw = put_new(0, conf_w.data(), H * 4);
+            say("DSpark layers on the cards");
+        }
+        for (int c = 0; c < NC; ++c) {
+            auto& b = B[c];
+            head[c] = lin("head", 0, H, c * VS, VS, {c});
+            fnorm[c] = all(c, "norm.weight", "BF16");
+            std::vector<Job> jobs;
+            auto list = [&](const Job& j, int tiles, int kparts, void*& map) {
+                JobList k;
+                k.jobs = jobs;
+                k.add(j, tiles, kparts);
+                jobs = k.jobs;
+                map = put_new(c, k.map.data(), k.map.size() * 4);
+                return (int)k.map.size();
+            };
+            Job q = job(head[c], b.xa, 1, 10, b.lo, VS, H);
+            q.nw = (uint64_t)fnorm[c], q.x2 = (uint64_t)b.x2;
+            b.nhmap = list(q, VS / 128, 4, b.hmap);
+            if (dspark) {
+                q.nw = (uint64_t)mout[c];
+                list(q, VS / 128, 4, b.hmap2);
+                b.nmpmap = list(job(mproj[c], (uint16_t*)b.tap + c * 3072, 1, 8, b.mo, H, 3 * H), 40, 3, b.mpmap);
+            }
+            b.hjobs = put_new(c, jobs.data(), jobs.size() * sizeof(Job));
+        }
+        for (auto p : stage) zeMemFree(rt->ctx, p);
+        embed = want("embed.weight", "BF16").data;
+        load_rope(dir);
+        load_engram(dir);
+        for (int c = 0; c < NC; ++c) say("card " + std::to_string(c) + ": " + std::to_string(rt->cards[c].allocated / 1048576) + " MiB");
+        for (int s = 1; s <= SM; ++s) record(s);
+        if (dspark) record_draft();
+        say("ready");
+    }
+    void load_rope(const std::string& dir);
+    void load_engram(const std::string& dir) {
+        for (const auto& d : opt.engram_dirs)
+            for (const auto& f : std::filesystem::directory_iterator(d))
+                if (f.path().extension() == ".safetensors") est.open_file(f.path().string());
+        if (const std::string f = dir + "/engram_meta.safetensors"; !st.has("engram.token_map") && std::filesystem::exists(f)) est.open_file(f);
+        auto take = [&](const char* n, auto& out) {
+            const auto& t = (st.has("engram.token_map") ? st : est).get(std::string("engram.") + n);
+            out.resize(t.nbytes / sizeof(out[0]));
+            std::memcpy(out.data(), t.data, t.nbytes);
+        };
+        hash.n_layers = 2, hash.max_ngram = 4, hash.n_heads = 8;
+        take("token_map", hash.token_map), take("hash_multipliers", hash.multipliers), take("hash_primes", hash.primes), take("hash_offsets", hash.offsets);
+        std::vector<int32_t> pad;
+        take("pad_id", pad);
+        hash.pad_id = pad[0];
+        std::vector<const SafetensorsStore*> stores{&st, &est};
+        std::vector<std::string> dirs{model_dir};
+        for (const auto& d : opt.engram_dirs) dirs.push_back(d);
+        store = std::make_unique<DsEngramStore>(stores, dirs, std::vector<int>{1, 14}, std::vector<int64_t>{384006168, 384016682}, DsEngramFormat::Auto, 1u << 20, 12);
+    }
+    std::string model_dir;
+
+    void fill_rows(Step* st_, uint16_t* emb, const int32_t* tok, int n, int pos0) {
+        st_->pos0 = pos0, st_->S = n;
+        for (int r = 0; r < n; ++r) {
+            if (tok[r] < 0 || tok[r] >= V) throw std::runtime_error("tp5: token id out of range");
+            std::memcpy(emb + (size_t)r * H, embed + (size_t)tok[r] * H * 2, H * 2);
+            const float p = (float)(pos0 + r), q = (float)std::max(pos0 + r - 1, 0);
+            for (int i = 0; i < 32; ++i) {
+                st_->csm[r][2 * i] = std::cos(p * fm[i]), st_->csm[r][2 * i + 1] = std::sin(p * fm[i]);
+                st_->csc[r][2 * i] = std::cos(p * fc[i]), st_->csc[r][2 * i + 1] = std::sin(p * fc[i]);
+                st_->csl[r][2 * i] = std::cos(q * fc[i]), st_->csl[r][2 * i + 1] = std::sin(q * fc[i]);
+            }
+        }
+    }
+    void run(std::array<std::unique_ptr<Rec>, NC>& r) {
+        for (auto& x : r) x->submit();
+        for (auto& x : r) x->wait();
+        for (int c = 0; c < NC; ++c)
+            if (*(volatile int*)B[c].err) throw std::runtime_error("tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(*(int*)B[c].err - 1));
+    }
+    void fill_step(const int32_t* tok, int n, int pos0) {
+        fill_rows(hst, hemb, tok, n, pos0);
+        hash.hash(tok, n, pos0, erows);
+        std::vector<int64_t> rows((size_t)n * 24);
+        for (int li = 0; li < 2; ++li) {
+            for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &erows[((size_t)t * 2 + li) * 24], 24 * 8);
+            store->fetch(li, rows.data(), rows.size(), hcod[li], hsca[li], n);
+        }
+    }
+};
+
+void DeepseekV41Tp5::Impl::load_rope(const std::string& dir) {
+    // rope_theta 10000 for the uncompressed layers; compress_rope_theta with the config's YaRN scaling for the others
+    std::ifstream f(dir + "/config.json");
+    const std::string js((std::istreambuf_iterator<char>(f)), {});
+    auto num = [&](const char* k, double dflt) {
+        const size_t at = js.find(std::string("\"") + k + "\"");
+        if (at == std::string::npos) return dflt;
+        return std::strtod(js.c_str() + js.find(':', at) + 1, nullptr);
+    };
+    const double tm = num("rope_theta", 10000), tc = num("compress_rope_theta", 160000), factor = num("factor", 1), orig = num("original_max_position_embeddings", 0),
+                 bf = num("beta_fast", 32), bs = num("beta_slow", 1);
+    std::fprintf(stderr, "[tp5] rope: theta %g / %g, yarn factor %g, original %g, beta %g / %g\n", tm, tc, factor, orig, bf, bs);
+    for (int i = 0; i < 32; ++i) fm[i] = 1.0f / std::pow((float)tm, (float)(2 * i) / 64.0f), fc[i] = 1.0f / std::pow((float)tc, (float)(2 * i) / 64.0f);
+    if (orig > 0) {
+        auto corrected = [&](double rot) { return 64 * std::log(orig / (rot * 2 * M_PI)) / (2 * std::log(tc)); };
+        const int low = std::max((int)std::floor(corrected(bf)), 0), high = std::min((int)std::ceil(corrected(bs)), 63);
+        const float den = (float)std::max((double)(high - low), 1e-3);
+        for (int i = 0; i < 32; ++i) {
+            const float ramp = std::min(1.0f, std::max(0.0f, ((float)i - (float)low) / den)), smooth = 1.0f - ramp;
+            fc[i] = fc[i] / (float)factor * (1.0f - smooth) + fc[i] * smooth;
+        }
+    }
+}
+
+#include "dsv41_tp5_prefill.inl"
+
+DeepseekV41Tp5::DeepseekV41Tp5(const std::string& dir, const Tp5Options& opt) : m_(std::make_unique<Impl>()) {
+    m_->opt = opt;
+    m_->model_dir = dir;
+    m_->load(dir);
+}
+DeepseekV41Tp5::~DeepseekV41Tp5() = default;
+
+void DeepseekV41Tp5::step(const int32_t* tokens, int n, int pos0) {
+    auto& m = *m_;
+    if (n < 1 || n > kRows || pos0 < 0 || pos0 + n > m.opt.max_seq_len) throw std::runtime_error("tp5: bad step");
+    m.fill_step(tokens, n, pos0);
+    m.run(m.rec[n]);
+    m.last_S = n;
+}
+DeepseekV41Tp5::Snapshot DeepseekV41Tp5::snapshot() {
+    Snapshot s;
+    s.data.resize(Impl::kRings);
+    m_->rt->get(0, s.data.data(), m_->rings[0], Impl::kRings);      // the attention cards hold equal copies
+    return s;
+}
+void DeepseekV41Tp5::restore(const Snapshot& s) {
+    if (s.data.size() != Impl::kRings) throw std::runtime_error("tp5: bad snapshot");
+    for (int c = 0; c < 4; ++c) m_->rt->put(c, m_->rings[c], s.data.data(), Impl::kRings);
+}
+std::string DeepseekV41Tp5::describe() const {
+    std::string s = "DeepSeek-V4.1-Flash on five cards (TP5), max_seq " + std::to_string(m_->opt.max_seq_len) + (m_->dspark ? ", DSpark" : "") + ", VRAM MiB";
+    for (const auto& c : m_->rt->cards) s += " " + std::to_string(c.allocated >> 20);
+    return s;
+}
+std::string DeepseekV41Tp5::engram_stats() const { return std::to_string(m_->store->hits()) + " cached, " + std::to_string(m_->store->misses()) + " read"; }
+bool DeepseekV41Tp5::prefill(const int32_t* tokens, int n, int pos0, int chunk, const std::function<bool()>& abort) {
+    auto& m = *m_;
+    if (n < 1 || pos0 < 0 || pos0 + n > m.opt.max_seq_len) throw std::runtime_error("tp5: bad prefill");
+    // a chunk starts at an even position (pairs of the compressed KV); short leftovers go through the decode path
+    if (pos0 & 1) step(tokens, 1, pos0), ++tokens, --n, ++pos0;
+    if (n > 32) {
+        if (!m.prefill(tokens, n - 1, pos0, chunk, abort)) return false;
+        tokens += n - 1, pos0 += n - 1, n = 1;
+    }
+    for (int k; n > 0; tokens += k, pos0 += k, n -= k) k = std::min(n, kRows), step(tokens, k, pos0);
+    return true;
+}
+int DeepseekV41Tp5::last_rows() const { return m_->last_S; }
+bool DeepseekV41Tp5::has_dspark() const { return m_->dspark; }
+void DeepseekV41Tp5::draft_begin(int anchor, int pos_next) {
+    auto& m = *m_;
+    const int32_t t[BLOCK] = {anchor, NOISE, NOISE, NOISE, NOISE};
+    m.fill_rows(m.hdst, m.hdemb, t, BLOCK, pos_next);
+    m.run(m.draft);
+}
+void DeepseekV41Tp5::draft_row(int i, int prev, float* conf) {
+    auto& m = *m_;
+    const uint16_t* e = (const uint16_t*)m.mk_embed + (size_t)prev * MR;
+    std::memcpy(m.hmemb + i * MR, e, MR * 2);
+    m.run(m.markov[i]);
+    if (conf) {
+        double z = m.hconf[i];
+        for (int j = 0; j < MR; ++j) {
+            const uint32_t u = (uint32_t)e[j] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            z += (double)f * m.conf_w[H + j];
+        }
+        *conf = (float)z;
+    }
+}
+const float* DeepseekV41Tp5::draft_logits(int card) const { return m_->B[card].hmk; }
+const float* DeepseekV41Tp5::logits(int card, int row) const { return m_->B[card].hlog + (size_t)row * VS; }
+void DeepseekV41Tp5::logits_row(int row, float* out) const {
+    for (int c = 0; c < NC; ++c) std::memcpy(out + c * VS, logits(c, row), VS * 4);
+}
+int DeepseekV41Tp5::argmax(int row) const {
+    int best = 0;
+    float v = -INFINITY;
+    for (int c = 0; c < NC; ++c) {
+        int at;
+        const float x = tp5_host::max_at(logits(c, row), VS, at);
+        if (x > v) v = x, best = c * VS + at;
+    }
+    return best;
+}
+void DeepseekV41Tp5::residual(int card, int row, std::vector<uint16_t>& out) const {
+    out.resize(HC * H);
+    m_->rt->get(card, out.data(), (uint16_t*)m_->B[card].h + (size_t)row * HC * H, HC * H * 2);
+}
+void DeepseekV41Tp5::print_times() const {
+    for (int c : {0, 4}) {
+        std::map<std::string, std::pair<int, double>> sum;
+        double end = 0, busy_to = 0, idle = 0;
+        for (const auto& s : m_->rec[m_->last_S][c]->spans()) {
+            auto& x = sum[s.name];
+            ++x.first, x.second += s.t1 - s.t0;
+            if (s.t0 > busy_to) idle += s.t0 - busy_to;
+            busy_to = std::max(busy_to, s.t1);
+            end = std::max(end, s.t1);
+        }
+        std::printf("card %d, %d rows: %.0f us, %.0f us between launches\n", c, m_->last_S, end, idle);
+        for (auto& [n, x] : sum) std::printf("  %-18s %4d launches %8.1f us  (%.2f each)\n", n.c_str(), x.first, x.second, x.second / x.first);
+    }
+}
+
+}  // namespace xe2

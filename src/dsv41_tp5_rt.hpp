@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+//
+// Small Level Zero layer of the five-card DeepSeek-V4.1 engine: one context over N cards, regular command lists that are
+// recorded once and replayed, explicit barriers, optional per-launch timestamps.
+#pragma once
+#include <level_zero/ze_api.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace tp5 {
+
+inline void zck(ze_result_t r, const char* what) {
+    if (r == ZE_RESULT_SUCCESS) return;
+    char b[200];
+    std::snprintf(b, sizeof b, "tp5: Level Zero error 0x%x in %s", (unsigned)r, what);
+    throw std::runtime_error(b);
+}
+
+struct Card {
+    ze_device_handle_t dev = nullptr;
+    uint32_t ord = 0, bus = 0;
+    ze_command_queue_handle_t q = nullptr;
+    ze_command_list_handle_t imm = nullptr;     // synchronous immediate list: uploads, small reads
+    std::map<std::string, ze_kernel_handle_t> kern;
+    uint64_t allocated = 0;
+};
+
+class Rt {
+public:
+    ze_driver_handle_t drv = nullptr;
+    ze_context_handle_t ctx = nullptr;
+    std::vector<Card> cards;
+    double ns_per_tick = 0;
+    uint64_t ts_mask = ~0ull;
+
+    explicit Rt(int want) {
+        zck(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
+        uint32_t n = 1;
+        zck(zeDriverGet(&n, &drv), "zeDriverGet");
+        ze_context_desc_t cd{ZE_STRUCTURE_TYPE_CONTEXT_DESC};
+        zck(zeContextCreate(drv, &cd, &ctx), "zeContextCreate");
+        n = 0;
+        zck(zeDeviceGet(drv, &n, nullptr), "zeDeviceGet");
+        std::vector<ze_device_handle_t> d(n);
+        zck(zeDeviceGet(drv, &n, d.data()), "zeDeviceGet");
+        for (auto h : d) {
+            ze_device_properties_t p{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2};
+            zck(zeDeviceGetProperties(h, &p), "zeDeviceGetProperties");
+            if (p.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) continue;
+            ze_pci_ext_properties_t pci{ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES};
+            zck(zeDevicePciGetPropertiesExt(h, &pci), "zeDevicePciGetPropertiesExt");
+            Card c;
+            c.dev = h;
+            c.bus = pci.address.bus;
+            ns_per_tick = 1e9 / (double)p.timerResolution;
+            ts_mask = p.kernelTimestampValidBits >= 64 ? ~0ull : (1ull << p.kernelTimestampValidBits) - 1;
+            cards.push_back(c);
+        }
+        std::sort(cards.begin(), cards.end(), [](const Card& a, const Card& b) { return a.bus < b.bus; });
+        if ((int)cards.size() < want) throw std::runtime_error("tp5: not enough cards");
+        cards.resize(want);
+        for (auto& c : cards) {
+            uint32_t g = 0;
+            zck(zeDeviceGetCommandQueueGroupProperties(c.dev, &g, nullptr), "queue groups");
+            std::vector<ze_command_queue_group_properties_t> gp(g, {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES});
+            zck(zeDeviceGetCommandQueueGroupProperties(c.dev, &g, gp.data()), "queue groups");
+            for (uint32_t i = 0; i < g; ++i)
+                if (gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) { c.ord = i; break; }
+            ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+            qd.ordinal = c.ord;
+            qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+            zck(zeCommandQueueCreate(ctx, c.dev, &qd, &c.q), "zeCommandQueueCreate");
+            qd.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
+            zck(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.imm), "zeCommandListCreateImmediate");
+        }
+    }
+
+    void load_module(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("tp5: cannot open " + path);
+        std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+        for (auto& c : cards) {
+            ze_module_desc_t md{ZE_STRUCTURE_TYPE_MODULE_DESC};
+            md.format = ZE_MODULE_FORMAT_NATIVE;
+            md.inputSize = b.size();
+            md.pInputModule = b.data();
+            ze_module_handle_t m;
+            zck(zeModuleCreate(ctx, c.dev, &md, &m, nullptr), "zeModuleCreate");
+            uint32_t n = 0;
+            zck(zeModuleGetKernelNames(m, &n, nullptr), "kernel names");
+            std::vector<const char*> names(n);
+            zck(zeModuleGetKernelNames(m, &n, names.data()), "kernel names");
+            for (auto nm : names) {
+                if (!std::strncmp(nm, "Intel_", 6)) continue;
+                ze_kernel_desc_t kd{ZE_STRUCTURE_TYPE_KERNEL_DESC};
+                kd.pKernelName = nm;
+                ze_kernel_handle_t k;
+                zck(zeKernelCreate(m, &kd, &k), nm);
+                ze_kernel_properties_t kp{ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+                zck(zeKernelGetProperties(k, &kp), nm);
+                if (kp.spillMemSize) std::fprintf(stderr, "tp5: kernel %s spills %u B\n", nm, kp.spillMemSize);
+                if (kp.requiredGroupSizeX) zck(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ), nm);
+                zck(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST), nm);
+                c.kern[nm] = k;
+            }
+        }
+    }
+
+    void* dev(int c, size_t bytes, size_t align = 4096) {
+        ze_device_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
+        ze_relaxed_allocation_limits_exp_desc_t rl{ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC};
+        rl.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
+        d.pNext = &rl;
+        void* p = nullptr;
+        zck(zeMemAllocDevice(ctx, &d, bytes, align, cards[c].dev, &p), "zeMemAllocDevice");
+        zck(zeContextMakeMemoryResident(ctx, cards[c].dev, p, bytes), "resident");
+        cards[c].allocated += bytes;
+        return p;
+    }
+    // Written by the other cards (uncached stores): resident on all of them, exported as the peer path expects.
+    void* mailbox(int c, size_t bytes) {
+        void* p = dev(c, bytes, 65536);
+        for (size_t o = 0; o < cards.size(); ++o)
+            if ((int)o != c) zck(zeContextMakeMemoryResident(ctx, cards[o].dev, p, bytes), "mailbox residency");
+        ze_ipc_mem_handle_t h{};
+        zck(zeMemGetIpcHandle(ctx, p, &h), "mailbox export");
+        return p;
+    }
+    void* host(size_t bytes) {
+        ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
+        void* p = nullptr;
+        zck(zeMemAllocHost(ctx, &d, bytes, 4096, &p), "zeMemAllocHost");
+        for (auto& c : cards) zck(zeContextMakeMemoryResident(ctx, c.dev, p, bytes), "host residency");
+        std::memset(p, 0, bytes);
+        return p;
+    }
+    void put(int c, void* dst, const void* src, size_t n) { zck(zeCommandListAppendMemoryCopy(cards[c].imm, dst, src, n, nullptr, 0, nullptr), "upload"); }
+    void get(int c, void* dst, const void* src, size_t n) { put(c, dst, src, n); }
+    void fill(int c, void* dst, uint32_t v, size_t n) { zck(zeCommandListAppendMemoryFill(cards[c].imm, dst, &v, 4, n, nullptr, 0, nullptr), "fill"); }
+};
+
+// One recorded, replayable command list on one card; or (live) an immediate list whose launches start at once.
+class Rec {
+public:
+    Rec(Rt& rt, int card, bool timed = false, bool live = false) : rt_(&rt), c_(card), timed_(timed) {
+        if (live) {
+            ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+            qd.ordinal = rt.cards[card].ord;
+            qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+            zck(zeCommandListCreateImmediate(rt.ctx, rt.cards[card].dev, &qd, &cl_), "zeCommandListCreateImmediate");
+            return;
+        }
+        ze_command_list_desc_t d{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+        d.commandQueueGroupOrdinal = rt.cards[card].ord;
+        zck(zeCommandListCreate(rt.ctx, rt.cards[card].dev, &d, &cl_), "zeCommandListCreate");
+        ze_fence_desc_t fd{ZE_STRUCTURE_TYPE_FENCE_DESC};
+        zck(zeFenceCreate(rt.cards[card].q, &fd, &fence_), "zeFenceCreate");
+    }
+    template <class... A>
+    void run(const char* name, uint32_t gx, uint32_t gy, uint32_t gz, const A&... a) {
+        auto it = rt_->cards[c_].kern.find(name);
+        if (it == rt_->cards[c_].kern.end()) throw std::runtime_error(std::string("tp5: no kernel ") + name);
+        ze_kernel_handle_t k = it->second;
+        uint32_t i = 0;
+        (arg(k, i, a, name), ...);
+        ze_group_count_t g{gx, gy, gz};
+        ze_event_handle_t ev = timed_ ? event(name) : nullptr;
+        zck(zeCommandListAppendLaunchKernel(cl_, k, &g, ev, 0, nullptr), name);
+        ++launches;
+    }
+    void group(const char* name, uint32_t local) {      // for kernels without a fixed work-group size
+        zck(zeKernelSetGroupSize(rt_->cards[c_].kern.at(name), local, 1, 1), name);
+    }
+    void drain() { zck(zeCommandListHostSynchronize(cl_, 20000000000ull), "drain"); }      // live lists only
+    void barrier() { zck(zeCommandListAppendBarrier(cl_, nullptr, 0, nullptr), "barrier"); }
+    void copy(void* d, const void* s, size_t n) { zck(zeCommandListAppendMemoryCopy(cl_, d, s, n, nullptr, 0, nullptr), "copy"); }
+    void close() { zck(zeCommandListClose(cl_), "close"); }
+    void submit() { zck(zeCommandQueueExecuteCommandLists(rt_->cards[c_].q, 1, &cl_, fence_), "execute"); }
+    void wait(uint64_t ns = 20000000000ull) {
+        ze_result_t r = zeFenceHostSynchronize(fence_, 0);
+        for (uint64_t spin = 0; r == ZE_RESULT_NOT_READY && spin < 4000000; ++spin) r = zeFenceHostSynchronize(fence_, 0);
+        if (r == ZE_RESULT_NOT_READY) r = zeFenceHostSynchronize(fence_, ns);
+        zck(r, "wait");
+        zck(zeFenceReset(fence_), "fence reset");
+    }
+    struct Span { std::string name; double t0, t1; };
+    std::vector<Span> spans() {                   // microseconds from the first launch
+        std::vector<Span> out;
+        uint64_t base = 0;
+        for (size_t i = 0; i < ev_.size(); ++i) {
+            ze_kernel_timestamp_result_t t{};
+            zck(zeEventQueryKernelTimestamp(ev_[i], &t), "timestamp");
+            if (!i) base = t.global.kernelStart;
+            out.push_back({names_[i], (double)((t.global.kernelStart - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3,
+                           (double)((t.global.kernelEnd - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3});
+            zck(zeEventHostReset(ev_[i]), "event reset");
+        }
+        return out;
+    }
+    int launches = 0;
+
+private:
+    template <class T>
+    void arg(ze_kernel_handle_t k, uint32_t& i, const T& v, const char* name) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        zck(zeKernelSetArgumentValue(k, i, sizeof(T), &v), (std::string(name) + " argument " + std::to_string(i)).c_str());
+        ++i;
+    }
+    ze_event_handle_t event(const char* name) {
+        const size_t i = ev_.size();
+        if (i % 1024 == 0) {
+            ze_event_pool_desc_t pd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC};
+            pd.flags = ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP | ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+            pd.count = 1024;
+            zck(zeEventPoolCreate(rt_->ctx, &pd, 1, &rt_->cards[c_].dev, &pool_), "event pool");
+        }
+        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC};
+        ed.index = (uint32_t)(i % 1024);
+        ze_event_handle_t e;
+        zck(zeEventCreate(pool_, &ed, &e), "event");
+        ev_.push_back(e);
+        names_.push_back(name);
+        return e;
+    }
+    Rt* rt_;
+    int c_;
+    bool timed_;
+    ze_command_list_handle_t cl_ = nullptr;
+    ze_fence_handle_t fence_ = nullptr;
+    ze_event_pool_handle_t pool_ = nullptr;
+    std::vector<ze_event_handle_t> ev_;
+    std::vector<std::string> names_;
+};
+
+}  // namespace tp5
