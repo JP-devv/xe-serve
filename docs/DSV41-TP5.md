@@ -52,8 +52,8 @@ The loader places everything else first, then looks at the free memory and choos
 | 524,288 | 256 of the 384 draft experts, left out; the token embeddings, in RAM |
 | 600,000 | 304 of the 384 draft experts, left out; the token embeddings, in RAM (loads, not tested further) |
 
-Why these two. The kernels read the embeddings straight from RAM, 10 KB a token. Draft experts only propose tokens, so leaving some out
-cannot change what the main model accepts, only how many drafts it accepts. In 4,800 tokens of a dozen prompts 117 of them were never
+Why these two. The kernels read the embeddings straight from RAM, 10 KB a token. Draft experts only propose tokens, and the main model
+decides about every one of them, so leaving some out costs accepted drafts and not quality. In 4,800 tokens of a dozen prompts 117 of them were never
 picked, the coldest 160 got one pick in 300 and the coldest 256 one in 14. The router picks among the ones that are there. Reading the
 other 256 from RAM was slower than doing without: 150 against 158 tok/s over sixteen other prompts. The main experts have no such cold
 set: which are rare depends on the text, and the coldest ones still got 2 % of a chat's picks. The KV is searched and read all over at
@@ -123,8 +123,14 @@ pipeline engine, only such retrieval tests.
 
 * The experts' sign / scale vectors are stored in 8 bits (sign and 7 bits of magnitude per 128 values). The error is about
   0.1 %, and it saves 250 MB a card.
-* The experts of the three DSpark layers are requantised from 4 to 3 bits. They only propose tokens; every token is checked by
-  the main model, so this can change the acceptance rate and not the output. The same holds for the draft experts that are left out.
+* The experts of the three DSpark layers are requantised from 4 to 3 bits. They only propose tokens, and every token of an answer
+  is the main model's choice. The same holds for the draft experts that are left out.
+* Greedy text with drafting is not letter for letter the text without it. Rejected drafts leave nothing behind: the scores after them are
+  the same bit for bit, whatever was rejected (`TP5_ROLL=<prompt tokens>` of the test tool). But the rows of one step share their
+  experts, which are then summed in another order than for a token alone. After the first layer nine rows of ten are still
+  identical and the others are off by 5e-5 at most (`TP5_SLOT=<position>`); 40 layers make that 0.02 in the log-probability of the
+  top token on average, 0.5 at worst, and close calls can fall the other way. The mean negative log-likelihood of 384 tokens was
+  1.480 a token at a time, 1.475 in steps of six and 1.480 in steps of eight.
 
 ## Files
 

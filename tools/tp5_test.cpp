@@ -72,6 +72,75 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (const char* ro = getenv("TP5_SLOT")) {      // <first position>: the residual of row r of a 6-row step against the same token alone, from the same state
+        const int n0 = atoi(ro), K = 120, R = 6;
+        for (int p = 0; p < n0; p += 8) m.step(tok.data() + p, std::min(8, n0 - p), p);
+        std::vector<std::vector<uint16_t>> one(K + R), six(K * R);
+        for (int k = 0; k < K + R; ++k) {
+            if (k < K) { m.step(tok.data() + n0 + k, R, n0 + k); for (int r = 0; r < R; ++r) m.residual(0, r, six[k * R + r]); }
+            m.step(tok.data() + n0 + k, 1, n0 + k);
+            m.residual(0, 0, one[k]);
+        }
+        printf("layers %d:", o.layers);
+        for (int r = 0; r < R; ++r) {
+            std::vector<double> e;
+            int bits = 0;
+            for (int k = 0; k < K; ++k) {
+                double d = 0, q = 0;
+                const auto &x = one[k + r], &y = six[k * R + r];
+                for (size_t i = 0; i < x.size(); ++i) { const double a = bf(x[i]), b = bf(y[i]); d += (a - b) * (a - b), q += a * a; }
+                e.push_back(std::sqrt(d / q)), bits += x == y;
+            }
+            std::sort(e.begin(), e.end());
+            printf("  row %d: same %d, median %.1e, worst %.1e", r, bits, e[K / 2], e[K - 1]);
+        }
+        printf("\n");
+        return 0;
+    }
+    if (const char* ro = getenv("TP5_ROLL")) {      // <prompt tokens>: rejected drafts must leave nothing behind; the same true tokens, with other rows after them in the step
+        const int n0 = atoi(ro), K = 384, V = DeepseekV41Tp5::kVocab;
+        struct Mode { const char* name; int rows, seed, by; };      // seed 0: the true tokens follow; by: rows kept of a step
+        const std::vector<Mode> modes = {{"1 row", 1, 0, 1}, {"1 row again", 1, 0, 1}, {"6 rows, garbage A", 6, 1, 1}, {"6 rows, garbage B", 6, 2, 1}, {"6 rows, true tokens", 6, 0, 1},
+                                         {"6 rows, all kept", 6, 0, 6}, {"2 rows, garbage", 2, 3, 1}, {"8 rows, all kept", 8, 0, 8}};
+        std::vector<std::vector<float>> L(modes.size(), std::vector<float>((size_t)K * V));
+        for (size_t q = 0; q < modes.size(); ++q) {
+            const auto& o_ = modes[q];
+            m.prefill(tok.data(), n0, 0);
+            std::srand(o_.seed);
+            for (int k = 0; k < K; k += o_.by) {
+                int32_t v[8];
+                for (int r = 0; r < o_.rows; ++r) v[r] = r < o_.by || !o_.seed ? tok[n0 + k + r] : std::rand() % V;
+                m.step(v, o_.rows, n0 + k);
+                for (int r = 0; r < o_.by && k + r < K; ++r) {
+                    float* l = L[q].data() + (size_t)(k + r) * V;
+                    m.logits_row(r, l);
+                    double mx = -1e30, z = 0;
+                    for (int i = 0; i < V; ++i) mx = std::max(mx, (double)l[i]);
+                    for (int i = 0; i < V; ++i) z += std::exp(l[i] - mx);
+                    for (int i = 0; i < V; ++i) l[i] = (float)(l[i] - mx - std::log(z));
+                }
+            }
+            double nl = 0;
+            for (int k = 0; k < K; ++k) nl -= L[q][(size_t)k * V + tok[n0 + k + 1]];
+            printf("%-20s nll %.4f |", o_.name, nl / K);
+            for (size_t w = 0; w < q; ++w) {
+                double kl = 0, d = 0, worst = 0;
+                int same = 0, bits = 0;
+                for (int k = 0; k < K; ++k) {
+                    const float *x = L[w].data() + (size_t)k * V, *y = L[q].data() + (size_t)k * V;
+                    int ax = 0, ay = 0;
+                    double e = 0;
+                    for (int i = 0; i < V; ++i) { if (x[i] > x[ax]) ax = i; if (y[i] > y[ay]) ay = i; e += std::exp(x[i]) * (x[i] - y[i]); }
+                    kl += e, same += ax == ay, bits += !std::memcmp(x, y, (size_t)V * 4);
+                    const double g = std::fabs(x[ax] - y[ax]);
+                    d += g, worst = std::max(worst, g);
+                }
+                printf(" [%zu] KL %.5f top %.3f/%.2f same %d bits %d", w, kl / K, d / K, worst, same, bits);
+            }
+            printf("\n"), fflush(stdout);
+        }
+        return 0;
+    }
     if (const char* lg = getenv("TP5_LONG")) {      // no reference: rate of a long prompt and the nll of its last 256 tokens, prompt path against 8-row steps
         const int N = std::min(atoi(lg), (int)tok.size()), k = 256, p0 = N - k;
         const char* pc = getenv("TP5_PREFILL");
