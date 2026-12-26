@@ -37,7 +37,7 @@ public:
     void rollback(int) {}                                       // every cache is indexed by position
     void dspark_ingest_hidden(int, int) {}                      // a step stores its rows' draft context itself
     std::string describe() const { return e_.describe(); }
-    std::string tier_stats() const { return "every weight on the cards; Engram rows from the SSD: " + e_.engram_stats(); }
+    std::string tier_stats() const { return std::string(e_.embeddings_on_cards() ? "every weight on the cards" : "every weight but the token embeddings on the cards") + "; Engram rows from the SSD: " + e_.engram_stats(); }
 
     int forward(const std::vector<int32_t>& t, int pos, std::vector<float>* logits, bool all_logits = false) {
         e_.step(t.data(), (int)t.size(), pos);

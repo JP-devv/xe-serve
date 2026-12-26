@@ -58,6 +58,7 @@ public:
     void restore(const Snapshot& s);
     std::string describe() const;
     std::string engram_stats() const;
+    bool embeddings_on_cards() const;
     // tests: the residual [4 * 5120] of a row after the last recorded layer, from one card
     void residual(int card, int row, std::vector<uint16_t>& out) const;
     void print_times() const;

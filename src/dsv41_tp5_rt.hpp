@@ -291,19 +291,24 @@ public:
     struct Span { std::string name; double t0, t1; };
     std::vector<Span> spans(bool forget = false) {      // microseconds from the first launch
         std::vector<Span> out;
-        uint64_t base = 0;
+        read_times(forget);
+        const uint64_t base = times_.empty() ? 0 : times_[0].t0;
+        auto us = [&](uint64_t t) { return (double)((t - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3; };
+        for (const auto& t : times_) out.push_back({t.name, us(t.t0), us(t.t1)});
+        times_.clear();
+        return out;
+    }
+    // Times of the launches so far (all complete). forget: those events are not used again; borrowed ones are their owner's to reset.
+    void read_times(bool forget) {
         for (size_t i = 0; i < ev_.size(); ++i) {
             ze_kernel_timestamp_result_t t{};
             zck(zeEventQueryKernelTimestamp(ev_[i], &t), "timestamp");
-            if (!i) base = t.global.kernelStart;
-            out.push_back({names_[i], (double)((t.global.kernelStart - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3,
-                           (double)((t.global.kernelEnd - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3});
+            times_.push_back({names_[i], t.global.kernelStart, t.global.kernelEnd});
             if (lent_[i]) continue;
             zck(zeEventHostReset(ev_[i]), "event reset");
             if (forget) zeEventDestroy(ev_[i]);
         }
         if (forget) ev_.clear(), names_.clear(), lent_.clear(), own_ = 0;      // (the pools stay: tests only)
-        return out;
     }
     int launches = 0;
 
@@ -339,6 +344,8 @@ private:
     std::vector<ze_event_handle_t> ev_;
     std::vector<std::string> names_;
     std::vector<bool> lent_;                 // the event belongs to somebody else
+    struct Ticks { std::string name; uint64_t t0, t1; };
+    std::vector<Ticks> times_;
     ze_event_handle_t done_ = nullptr;
     size_t own_ = 0;
 };

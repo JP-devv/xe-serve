@@ -644,6 +644,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     r.barrier();
     if (opt.layers <= 14) r.signal(m.idle);
     r.drain();
+    if (opt.timed_prefill) r.read_times(true);
     if (*(volatile int*)err) throw std::runtime_error("tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(*(int*)err - 1));
 }
 

@@ -884,6 +884,7 @@ bool DeepseekV41Tp5::prefill(const int32_t* tokens, int n, int pos0, int chunk, 
     for (int k; n > 0; tokens += k, pos0 += k, n -= k) k = std::min(n, kRows), step(tokens, k, pos0);
     return true;
 }
+bool DeepseekV41Tp5::embeddings_on_cards() const { return m_->emb_vram; }
 int DeepseekV41Tp5::last_rows() const { return m_->last_S; }
 bool DeepseekV41Tp5::has_dspark() const { return m_->dspark; }
 void DeepseekV41Tp5::draft_begin(int anchor, int pos_next) {
