@@ -447,28 +447,9 @@ kernel void tp5_lin(global const Job* jobs, global const uint* wgmap, const int 
     }
 }
 
-// Step data and embedding rows (host memory) to the card; the four copies start equal. Grid (5 * S).
-WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5_begin(global const Step* hs, global Step* ds, global const ushort* emb, global ushort* h, global ushort* xa,
-                      global float* x2, const int S) {
-    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
-    if (get_group_id(0) == 0) {
-        const int n = sizeof(Step) / 4;
-        for (int i = get_local_id(0); i < n; i += 128) ((global uint*)ds)[i] = ((global const uint*)hs)[i];
-    }
-    if (row >= S) return;
-    const ushort8 e = intel_sub_group_block_read_us8(emb + (size_t)row * HD + ch * 128);
-    float xv[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) xv[j] = bf2f(e[j]);
-    #pragma unroll
-    for (int c = 0; c < HC; ++c) intel_sub_group_block_write_us8(h + ((size_t)row * HC + c) * HD + ch * 128, e);
-    put_xa(xv, xa, x2, row, ch);
-}
-
 // The embedding table lives on the five cards, each with its columns of every token: cards 0..3 n0 chunks of 128, card 4 the rest.
-// A card sends its columns of the rows to all (grid ceil(rows * nc / 8)) and starts the four copies from what arrives, as
-// tp5_begin does (grid (5 * S)). Boxes: rowbox_at's layout, read empty again before their next use.
+// A card sends its columns of the rows to all (grid ceil(rows * nc / 8)) and starts the four copies from what arrives
+// (grid (5 * S)). Boxes: rowbox_at's layout, read empty again before their next use.
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_emb_send(global const ushort* table, global const int* tok, const int rows, const int c0, const int nc, const ulong b0,
                          const ulong b1, const ulong b2, const ulong b3, const ulong b4) {
@@ -489,6 +470,28 @@ kernel void tp5_emb_take(global const Step* hs, global Step* ds, const ulong min
     }
     if (row >= S) return;
     const ushort8 e = as_ushort8(slot_take(rowbox_at(mine, row, ch), err, min(ch / n0, 4)));
+    float xv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xv[j] = bf2f(e[j]);
+    #pragma unroll
+    for (int c = 0; c < HC; ++c) intel_sub_group_block_write_us8(h + ((size_t)row * HC + c) * HD + ch * 128, e);
+    put_xa(xv, xa, x2, row, ch);
+}
+// The same for a chunk of a prompt, by the copy engines: a card's columns of all rows [column][row][16] uint4, then the four copies
+// from its own columns (in `own`) and the others'.
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5p_emb_pack(global const ushort* table, global const int* tok, const int rows, const int nc, global uint4* out) {      // grid (rows * nc / 8)
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t % rows, ch = t / rows;
+    if (ch >= nc) return;
+    out[((size_t)ch * rows + row) * 16 + get_sub_group_local_id()] = pack8(intel_sub_group_block_read_us8(table + ((size_t)tok[row] * nc + ch) * 128));
+}
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5p_emb_take(global const uint4* own, global uint4* in, const int c0, const int nc, const int rows, global ushort* h, global ushort* xa,
+                          global float* x2) {                                                                       // grid (5 * rows)
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
+    if (row >= rows) return;
+    const size_t at = ((size_t)ch * rows + row) * 16 + get_sub_group_local_id();
+    const ushort8 e = as_ushort8(ch >= c0 && ch < c0 + nc ? own[at] : __builtin_IB_lsc_load_global_uint4(in + at, 0, LD_UCUC));
     float xv[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) xv[j] = bf2f(e[j]);
@@ -631,7 +634,8 @@ kernel void tp5_sum(global const float* part, const int P, const int part_stride
     float y[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) y[j] = bfr(s014[j] + s23[j]);
-    hc_step(y, h, mix, xa, x2, row, ch);
+    ushort8 hn[4];
+    hc_step(y, h, mix, xa, x2, row, ch, hn);
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -831,26 +835,20 @@ kernel void tp5_ixkey(global const ushort* lat, global const ushort* wk, global 
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// Index: score of every visible key, as an order-preserving 16-bit key of the bf16 score (0 = not visible). The groups
-// stride over the key blocks, so one recorded launch serves every length.
+// Index: score of every visible key (tp5p_ixscore in dsv41_tp5_pre.cl), as an order-preserving 16-bit key of the bf16 score, 0 = not
+// visible, and the best of every block of 8. The layers after the last source layer only look at that layer's 2048 best blocks: here
+// their keys alone get a score, in the same places. Grid (block stride, rows).
 // ------------------------------------------------------------------------------------------------------------
-inline ushort ord16(const ushort b) { return (b & 0x8000) ? (ushort)~b : (ushort)(b | 0x8000); }
-
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5_ixscore(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is,
-                        global const Step* st, const int ratio, const int first, const int rows, const int cap, const float wscale,
-                        global ushort* out) {
-    // rows [first, first + rows) of the call, to out[row - first][cap]; grid (key stride, ceil(rows / 8))
-    const int r0 = get_group_id(1) * SMAX, S = min(rows - r0, SMAX), pos0 = st->pos0 + first + r0;
-    q += (size_t)(first + r0) * 4096; w += (size_t)(first + r0) * 512; out += (size_t)r0 * cap;
-    const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), G = get_num_groups(0);
-    const int nmax = (pos0 + S) / ratio;
-    float2 wh[SMAX];
-    for (int r = 0; r < S; ++r) {
-        const uint2 a = intel_sub_group_block_read2((global const uint*)(w + (size_t)r * 512));
-        wh[r] = (float2)(bfr(as_float(a.s0) * wscale), bfr(as_float(a.s1) * wscale));
-    }
-    for (int k0 = get_group_id(0) * 128 + sg * 8; k0 < nmax; k0 += G * 128) {
+kernel void tp5_ixkept(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is, global const int* kept,
+                       global const Step* st, const int ratio, const int cap, const float wscale, global ushort* out) {
+    const int r = get_group_id(1), sg = get_sub_group_id(), lane = get_sub_group_local_id(), vis = (st->pos0 + r + 1) / ratio;
+    q += (size_t)r * 4096; w += (size_t)r * 512; out += (size_t)r * cap; kept += (size_t)r * 2048;
+    const uint2 a = intel_sub_group_block_read2((global const uint*)w);
+    const float2 wh = (float2)(bfr(as_float(a.s0) * wscale), bfr(as_float(a.s1) * wscale));
+    for (int n = get_group_id(0) * 16 + sg; n < 2048; n += get_num_groups(0) * 16) {
+        const int k0 = kept[n] * 8;
+        if (k0 < 0) break;
         const uint8 c = intel_sub_group_block_read8(ic + (size_t)k0 * 16);
         ushort8 kv[8];      // [slot][key]
         #pragma unroll
@@ -859,109 +857,114 @@ kernel void tp5_ixscore(global const ushort* q, global const float* w, global co
             #pragma unroll
             for (int s = 0; s < 8; ++s) kv[s][i] = (ushort)(as_uint(e2m1_at(c[i], s, sc)) >> 16);
         }
-        for (int r = 0; r < S; ++r) {
-            float8 tot = 0.0f;
-            __attribute__((opencl_unroll_hint(1)))
-            for (int hh = 0; hh < 2; ++hh) {
-                float8 acc = 0.0f;
-                global const uint* qp = (global const uint*)(q + (size_t)r * 4096) + hh * 1024;
-                #pragma unroll
-                for (int s = 0; s < 8; ++s) acc = DPB(as_short8(kv[s]), as_int8(intel_sub_group_block_read8(qp + s * 128)), acc);
-                const float ww = hh ? wh[r].s1 : wh[r].s0;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) tot[i] += sub_group_reduce_add(bfr(fmax(bfr(acc[i]), 0.0f) * ww));
-            }
-            const int vis = (pos0 + r + 1) / ratio;
-            ushort8 o;
+        float8 tot = 0.0f;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float8 acc = 0.0f;
+            global const uint* qp = (global const uint*)q + hh * 1024;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) o[i] = k0 + i < vis ? ord16(f2bf(tot[i])) : (ushort)0;
-            if (lane == 0) vstore8(o, 0, out + (size_t)r * cap + k0);
+            for (int s = 0; s < 8; ++s) acc = DPB(as_short8(kv[s]), as_int8(intel_sub_group_block_read8(qp + s * 128)), acc);
+            const float ww = hh ? wh.s1 : wh.s0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) tot[i] += sub_group_reduce_add(bfr(fmax(bfr(acc[i]), 0.0f) * ww));
         }
+        ushort8 o;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = k0 + i < vis ? ord16(f2bf(tot[i])) : (ushort)0;
+        if (lane == 0) vstore8(o, 0, out + k0);
     }
 }
 
-// Candidate blocks: the best key of each block of 8, the newest block pinned.
-WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5_ixblocks(global const ushort* score, global const Step* st, const int ratio, const int first, const int cap,
-                         global ushort* bk) {
-    const int r = get_global_id(1), n = (st->pos0 + first + r + 1) / ratio, last = (n - 1) >> 3, G = get_global_size(0);
-    for (int b = get_global_id(0); b <= last && n > 0; b += G) {
-        const ushort8 v = vload8(b, score + (size_t)r * cap);
-        const ushort4 a = max(v.lo, v.hi);
-        const ushort2 c = max(a.lo, a.hi);
-        bk[(size_t)r * (cap >> 3) + b] = b == last ? (ushort)0xFFFF : max(c.s0, c.s1);
-    }
-}
-
-// The k largest keys (ties: lower position first). mode 0: positions of the keys, ascending, then -1, to out[row][512]
-// (1: only keys of kept blocks); mode 2: flags to keep[row][block]. One work-group per row, rows from `first` on.
-// The threshold is found four bits at a time: every pass counts the keys at or above 15 candidates.
-__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global const Step* st, const int ratio,
-                             const int first, const int cap, const int k_req, const int mode, global int* out) {
-    const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), NS = get_num_sub_groups();      // NS <= 64
-    const int vis = (st->pos0 + first + r + 1) / ratio, n = mode == 2 ? (vis + 7) >> 3 : vis;
-    const int stride = mode == 2 ? cap >> 3 : cap;
-    global const ushort* kr = key + (size_t)r * stride;
-    global ushort* kp = (global ushort*)(keep + (size_t)r * (((cap + 1023) >> 10) << 4));      // a bit for every block of 8 latents; whole chunks
-    local int at_[4][64][16];
-    local int cnt[2][64];
-    const int seg = ((n + NS - 1) / NS + 127) & ~127, b0 = min(n, sg * seg), b1 = min(n, b0 + seg);
+// Positions of the k largest of n 16-bit keys (ties: lower position first), ascending, to `pos`; returns how many (zeros do not count). Every
+// thread of the group takes a part of the keys. The threshold is found four bits at a time: a pass counts the keys at or above 15
+// candidates. `pin`: a position that is always taken.
 #define SEL_FOR(BODY) \
     for (int p = b0; p < b1; p += 128) { \
-        const ushort8 _k = intel_sub_group_block_read_us8(kr + p); \
-        const uint _m = mode == 1 ? kp[p >> 7] : 0u; \
+        const ushort8 _k = intel_sub_group_block_read_us8(key + p); \
         _Pragma("unroll") for (int j = 0; j < 8; ++j) { \
             const int t = p + j * 16 + lane; \
-            uint k = t < b1 ? _k[j] : 0u; \
-            if (mode == 1 && !((_m >> ((t & 127) >> 3)) & 1u)) k = 0u; \
+            const uint k = t < b1 ? t == pin ? 0xFFFFu : _k[j] : 0u; \
             BODY } }
-    int fin = 0;
-    SEL_FOR(fin += k != 0u;)
-    fin = work_group_reduce_add(fin);
-    const int k = min(k_req, fin), all = k == fin;
-    uint thr = 0u;
-    int above = 0;                        // keys at or above the top of the range [thr, thr + 16 << shift)
-    if (!all)
-        __attribute__((opencl_unroll_hint(1)))
-        for (int lv = 0; lv < 4; ++lv) {
-            const int shift = 12 - 4 * lv;
-            int c[16];
-            #pragma unroll
-            for (int d = 1; d < 16; ++d) c[d] = 0;
-            SEL_FOR(_Pragma("unroll") for (int d = 1; d < 16; ++d) c[d] += k >= thr + ((uint)d << shift);)
-            int v = 0;
-            #pragma unroll
-            for (int d = 1; d < 16; ++d) { const int q = sub_group_reduce_add(c[d]); if (lane == d) v = q; }
-            intel_sub_group_block_write((local uint*)&at_[lv][sg][0], as_uint(v));
-            barrier(CLK_LOCAL_MEM_FENCE);
-            int tot = 0;
-            for (int i = 0; i < NS; ++i) tot += as_int(intel_sub_group_block_read((local const uint*)&at_[lv][i][0]));
-            const int dg = sub_group_reduce_max(lane && tot >= k ? lane : 0);
-            if (dg < 15) above = sub_group_broadcast(tot, dg + 1);
-            thr += (uint)dg << shift;
-        }
-    const int need = k - above;           // keys equal to the threshold to take
-    int gt = 0, tie = 0;
-    SEL_FOR(gt += all ? k != 0u : k > thr; tie += !all && k == thr && k;)
-    gt = sub_group_reduce_add(gt);
-    tie = sub_group_reduce_add(tie);
-    if (lane == 0) { cnt[0][sg] = gt; cnt[1][sg] = tie; }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    int gb = 0, tb = 0;
-    for (int i = 0; i < sg; ++i) { gb += cnt[0][i]; tb += cnt[1][i]; }
-    int at = gb + min(tb, need);
-    global int* o = out + (size_t)(first + r) * 512;
-    SEL_FOR(
-        const int g = all ? k != 0u : k > thr;
-        const int e = !all && k == thr && k;
-        if (mode == 2 || sub_group_any(g || e)) {
-        const int take = g || (e && tb + sub_group_scan_exclusive_add(e) < need);
-        if (mode == 2) { const uint bits = sub_group_ballot(take).s0; if (!lane) kp[t >> 4] = (ushort)bits; }
-        else { const int slot = at + sub_group_scan_exclusive_add(take); if (take) o[slot] = t; }
-        at += sub_group_reduce_add(take);
-        tb += sub_group_reduce_add(e); })
-    if (mode != 2) for (int i = get_local_id(0); i < 512; i += NS * 16) if (i >= k) o[i] = -1;
+#define DEF_LARGEST(NAME, SPACE) \
+inline int NAME(SPACE const ushort* key, const int n, const int k_req, const int pin, local int at_[4][64][16], local int cnt[2][64], local int* pos) { \
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), NS = get_num_sub_groups();      /* <= 64 */ \
+    const int seg = ((n + NS - 1) / NS + 127) & ~127, b0 = min(n, sg * seg), b1 = min(n, b0 + seg); \
+    int fin = 0; \
+    SEL_FOR(fin += k != 0u;) \
+    fin = work_group_reduce_add(fin); \
+    const int want = min(k_req, fin), all = want == fin; \
+    uint thr = 0u; \
+    int above = 0;                        /* keys at or above the top of the range [thr, thr + 16 << shift) */ \
+    if (!all) \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int lv = 0; lv < 4; ++lv) { \
+            const int shift = 12 - 4 * lv; \
+            int c[16]; \
+            _Pragma("unroll") for (int d = 1; d < 16; ++d) c[d] = 0; \
+            SEL_FOR(_Pragma("unroll") for (int d = 1; d < 16; ++d) c[d] += k >= thr + ((uint)d << shift);) \
+            int v = 0; \
+            _Pragma("unroll") for (int d = 1; d < 16; ++d) { const int q = sub_group_reduce_add(c[d]); if (lane == d) v = q; } \
+            intel_sub_group_block_write((local uint*)&at_[lv][sg][0], as_uint(v)); \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            int tot = 0; \
+            for (int i = 0; i < NS; ++i) tot += as_int(intel_sub_group_block_read((local const uint*)&at_[lv][i][0])); \
+            const int dg = sub_group_reduce_max(lane && tot >= want ? lane : 0); \
+            if (dg < 15) above = sub_group_broadcast(tot, dg + 1); \
+            thr += (uint)dg << shift; \
+        } \
+    const int need = want - above;        /* keys equal to the threshold to take */ \
+    int gt = 0, tie = 0; \
+    SEL_FOR(gt += all ? k != 0u : k > thr; tie += !all && k == thr && k;) \
+    gt = sub_group_reduce_add(gt); \
+    tie = sub_group_reduce_add(tie); \
+    if (lane == 0) { cnt[0][sg] = gt; cnt[1][sg] = tie; } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    int gb = 0, tb = 0; \
+    for (int i = 0; i < sg; ++i) { gb += cnt[0][i]; tb += cnt[1][i]; } \
+    int at = gb + min(tb, need); \
+    SEL_FOR( \
+        const int g = all ? k != 0u : k > thr; \
+        const int e = !all && k == thr && k; \
+        if (sub_group_any(g || e)) { \
+        const int take = g || (e && tb + sub_group_scan_exclusive_add(e) < need); \
+        const int slot = at + sub_group_scan_exclusive_add(take); if (take) pos[slot] = t; \
+        at += sub_group_reduce_add(take); \
+        tb += sub_group_reduce_add(e); }) \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    return want; }
+DEF_LARGEST(largest_g, global)
+DEF_LARGEST(largest_l, local)
 #undef SEL_FOR
+
+// The 512 best keys of a row, ascending, then -1, to out[first + row][512]. They are all in the 512 blocks with the best maxima (at least 512 keys
+// reach the 512th of these; ties go to the lower position in both), so an eighth of the keys is searched, then 4096 of them.
+// kept: the blocks to look in instead, [first + row][2048]. Grid (rows), one work-group a row, of at most 64 threads.
+#define PICK_BODY(BLOCKS, FIND) \
+    const int r = get_group_id(0), id = get_local_id(0), W = get_local_size(0), vis = (st->pos0 + first + r + 1) / ratio; \
+    local int at_[4][64][16], cnt[2][64], list[BLOCKS], pos[512]; \
+    local ushort near_[BLOCKS * 8]; \
+    global const ushort* sr = score + (size_t)r * cap; \
+    int nb; \
+    FIND \
+    for (int i = id; i < nb; i += W) vstore8(vload8(list[i], sr), i, near_); \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    const int k = largest_l(near_, nb * 8, 512, -1, at_, cnt, pos); \
+    global int* o = out + (size_t)(first + r) * 512; \
+    for (int i = id; i < 512; i += W) o[i] = i < k ? list[pos[i] >> 3] * 8 + (pos[i] & 7) : -1;
+__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixpick(global const ushort* score, global const ushort* best, global const Step* st, const int ratio, const int first,
+                                                                      const int cap, global int* out) {
+    PICK_BODY(512, nb = largest_g(best + (size_t)r * (cap >> 3), (vis + 7) >> 3, 512, -1, at_, cnt, list);)
+}
+__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixpick_kept(global const ushort* score, global const int* kept, global const Step* st, const int ratio, const int first,
+                                                                           const int cap, global int* out) {
+    PICK_BODY(2048, kept += (size_t)(first + r) * 2048; nb = 0; for (int i = id; i < 2048; i += W) { const int b = kept[i]; list[i] = b; nb += b >= 0; } nb = work_group_reduce_add(nb);)
+}
+// The 2048 best blocks of a row, the newest among them, ascending, then -1: what the later layers look in.
+__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixblocks(global const ushort* best, global const Step* st, const int ratio, const int first, const int cap, global int* kept) {
+    const int r = get_group_id(0), id = get_local_id(0), W = get_local_size(0), vis = (st->pos0 + first + r + 1) / ratio, nb = (vis + 7) >> 3;
+    local int at_[4][64][16], cnt[2][64], list[2048];
+    const int k = largest_g(best + (size_t)r * (cap >> 3), nb, 2048, nb - 1, at_, cnt, list);
+    for (int i = id; i < 2048; i += W) kept[(size_t)(first + r) * 2048 + i] = i < k ? list[i] : -1;
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -990,6 +993,7 @@ inline ushort4 kv_part4(global const ushort* win, global const uint* kc, global 
     return o;
 }
 
+void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, enum LSC_LDCC opt);
 // k8: 8-bit keys for the scores (the values stay 4-bit); null: the 4-bit latents serve as both
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_attn1(global const ushort* q, global const ushort* win, global const uint* kc, global const uchar* ks, global const uchar* k8,
@@ -1021,7 +1025,12 @@ kernel void tp5_attn1(global const ushort* q, global const ushort* win, global c
     for (int j = 0; j < 4; ++j) {
         ushort8 kv[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) kv[i] = in_win || !k8 ? kv_part8(win, kc, ks, in_win, max(id4[i], 0), j, lane) : key_part8(k8, ks, max(id4[i], 0), j, lane);
+        for (int i = 0; i < 4; ++i) {
+            const int id = max(id4[i], 0);
+            if (in_win || !k8) { kv[i] = kv_part8(win, kc, ks, in_win, id, j, lane); continue; }
+            __builtin_IB_lsc_prefetch_global_uint(kc + (size_t)id * 64 + j * 16 + lane, 0, LD_CC);      // the values, for the second half: they are all over the KV
+            kv[i] = key_part8(k8, ks, id, j, lane);
+        }
         #pragma unroll
         for (int s = 0; s < 8; ++s)
             sc = DPB(as_short4((ushort4)(kv[0][s], kv[1][s], kv[2][s], kv[3][s])), as_int8(intel_sub_group_block_read8(qp + (j * 8 + s) * 128)), sc);
@@ -1275,34 +1284,33 @@ kernel void tp5p_add(global const ushort* mine, global const ushort* inbox, cons
     for (int j = 0; j < 8; ++j) o[j] = f2bf(s[j]);
     *rowbox_at((ulong)out, row, ch) = pack8(o);
 }
+
+// The finished rows of a sum as the input of a projection. Grid (5 * rows).
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_apply(global const ushort* in, const int rows, const int own0, const int own1, global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
+kernel void tp5p_take(global const ushort* in, const int rows, const int own0, const int own1, global ushort* xa, global float* x2) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
     if (row >= rows) return;
     const ushort8 v = as_ushort8(row >= own0 && row < own1 ? *rowbox_at((ulong)in, row, ch) : __builtin_IB_lsc_load_global_uint4(rowbox_at((ulong)in, row, ch), 0, LD_UCUC));
-    float y[8];
+    float x[8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) y[j] = bf2f(v[j]);
-    hc_step(y, h, mix, xa, x2, row, ch);
+    for (int j = 0; j < 8; ++j) x[j] = bf2f(v[j]);
+    put_xa(x, xa, x2, row, ch);
 }
 
-// Engram of many rows: card 4 sends the value rows, cards 0..3 their gates (gatebox[source 4][row][16] uint4); then all apply.
+// Engram of many rows: card 4 packs the value rows for the copy engines, cards 0..3 send their gates (gatebox[source 4][row][16]
+// uint4); then all apply.
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_eg_send(global const float* part, global const float* gate, const int rows, const int card, const ulong r0, const ulong r1,
-                         const ulong r2, const ulong r3, const ulong r4, const ulong g0, const ulong g1, const ulong g2, const ulong g3,
-                         const ulong g4) {
+kernel void tp5p_eg_send(global const float* part, global const float* gate, const int rows, const int card, global ushort* values,
+                         const ulong g0, const ulong g1, const ulong g2, const ulong g3, const ulong g4) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), lane = get_sub_group_local_id();
     if (card == 4) {                  // grid (5 * rows)
         const int row = t / NCH, ch = t % NCH;
         if (row >= rows) return;
-        const ulong box[4] = {r0, r1, r2, r3};
         const float8 a = as_float8(intel_sub_group_block_read8((global const uint*)part + (size_t)row * HD + ch * 128));
         ushort8 o;
         #pragma unroll
         for (int j = 0; j < 8; ++j) o[j] = f2bf(a[j]);
-        const uint4 v = pack8(o);
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) __builtin_IB_lsc_store_global_uint4(rowbox_at(box[c], row, ch), 0, v, ST_UCUC);
+        *rowbox_at((ulong)values, row, ch) = pack8(o);
     } else {                          // grid (ceil(rows / 8))
         if (t >= rows) return;
         const ulong box[5] = {g0, g1, g2, g3, g4};
@@ -1320,8 +1328,8 @@ kernel void tp5p_eg_gates(global const float* gate, const int rows, const int ca
     if (get_sub_group_local_id() == 0) gates[row * 4 + c] = g;
 }
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_eg_apply(global const float* part, global const float* gates, const int rows, const int card, const ulong mine,
-                          global int* err, global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
+kernel void tp5p_eg_apply(global const float* part, global const float* gates, const int rows, const int card, global const ushort* values,
+                          global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
     if (row >= rows) return;
     ushort8 val;
@@ -1330,7 +1338,7 @@ kernel void tp5p_eg_apply(global const float* part, global const float* gates, c
         #pragma unroll
         for (int j = 0; j < 8; ++j) val[j] = f2bf(a[j]);
     } else {
-        val = as_ushort8(slot_take(rowbox_at(mine, row, ch), err, 4));
+        val = as_ushort8(__builtin_IB_lsc_load_global_uint4(rowbox_at((ulong)values, row, ch), 0, LD_UCUC));
     }
     const float4 pre = vload4(0, mix + row * 32), g = vload4(row, gates);
     global ushort* hp = h + (size_t)row * (HC * HD) + ch * 128;

@@ -278,6 +278,7 @@ public:
     void drain() { zck(zeCommandListHostSynchronize(cl_, 20000000000ull), "drain"); }      // live lists only
     void signal(ze_event_handle_t e) { zck(zeCommandListAppendSignalEvent(cl_, e), "signal"); }
     void barrier() { zck(zeCommandListAppendBarrier(cl_, nullptr, 0, nullptr), "barrier"); }
+    void copy(void* d, const void* s, size_t n, ze_event_handle_t done) { zck(zeCommandListAppendMemoryCopy(cl_, d, s, n, done, 0, nullptr), "copy"); }
     void copy(void* d, const void* s, size_t n) { zck(zeCommandListAppendMemoryCopy(cl_, d, s, n, nullptr, 0, nullptr), "copy"); }
     void close() { zck(zeCommandListClose(cl_), "close"); }
     void submit() { zck(zeCommandQueueExecuteCommandLists(rt_->cards[c_].q, 1, &cl_, fence_), "execute"); }

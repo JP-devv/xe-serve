@@ -245,10 +245,10 @@ TARGETS = [
     # spill: one with scratch memory makes the wide prompt kernels up to three times slower for the rest of the process.
     ("dsv41_tp5", "dsv41_tp5.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     38, True, None),
+     40, True, None),
     ("dsv41_tp5_pre", "dsv41_tp5_pre.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     17, True, None),
+     18, True, None),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     # 60 = 57 + 3 (W8g32 x A8 HC prefill: down m32_n256, down m32_n320, up m64).

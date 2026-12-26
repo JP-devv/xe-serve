@@ -1,9 +1,9 @@
 # DeepSeek-V4.1-Flash on five Arc Pro B70 (`--tp 5`)
 
-`--tp 5` keeps the whole text model of the EXL3 2.25 bpw checkpoint on five B70 cards: all 40 layers, the token embeddings, the
-output head and the DSpark layers. Only the Engram tables stay outside, on the SSD (their scales, 6 GB, are read into RAM). The
-vision tower is not loaded: this engine is text only. All cards work on every token together (tensor parallel), so one stream
-gets the speed of the whole box.
+`--tp 5` runs the whole text model of the EXL3 2.25 bpw checkpoint on five B70 cards: all 40 layers, the output head, the DSpark
+layers and a KV of up to 524,288 tokens. The Engram tables stay on the SSD (their scales, 6 GB, are read into RAM). Long contexts
+also move what is used least to RAM, see "Memory". The vision tower is not loaded: this engine is text only. All cards work on
+every token together (tensor parallel), so one stream gets the speed of the whole box.
 
 ## Run it
 
@@ -11,14 +11,13 @@ gets the speed of the whole box.
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 ./build/xe-serve --serve --model <exl3 dir> --engram-dir <dir with the Engram shards> \
-    --tp 5 --devices all --max-seq 131072 --port 8000
+    --tp 5 --devices all --max-seq 524288 --port 8000
 ```
 
 * Loading takes about 50 s. One request runs at a time.
 * DSpark drafting is on by default (`--dspark 0` turns it off and frees its memory).
-* `--max-seq` up to about 143000 keeps everything on the cards. Beyond that, and up to 196608, the token embeddings (1.23 GiB)
-  and DSpark's small embedding (63 MiB) stay in the mapped checkpoint file, 10 KB a token; the start log says which it is. The
-  speed is the same. The cards are full either way: 50 to 250 MiB stay free on cards 0-3.
+* The KV is k8v4 by default: 8-bit keys for the attention scores, 4-bit values. `--kv-quant fp4` uses the 4-bit latents for both, as
+  the model was trained, in 2.4 times less memory.
 * The engine sets `ForcePreemptionMode=3` for the compute driver (unless the environment has it). The driver otherwise reserves
   184 MiB a card to save threads in the middle of a kernel.
 * A prompt longer than `--max-seq` gets a 400 error; an answer that reaches it ends with `length`.
@@ -26,51 +25,85 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
   preloaded library that calls `prctl(PR_SET_DUMPABLE, 0)` keeps `nvtop` away from the server.
 * Peer access between all five cards is required (resizable BAR, one PCIe switch or root complex).
 
-## Measured (five B70, PCIe 4.0 switch, i7-13700K, stock clocks)
+## Memory
 
-| What | Result |
-|---|---|
-| Decode, one token a step | 8.8 to 8.9 ms, about 113 tok/s |
-| Decode with DSpark, greedy, test tool | 213 and 229 tok/s (3.7 and 4.0 tokens a round of 17.3 ms) |
-| Decode with DSpark, over HTTP, answers of 30 tokens or more | 134 to 202 tok/s, by how predictable the text is |
-| Prompt, 173k tokens, over HTTP (`--max-seq 196608`) | 6150 tok/s, 28.2 s to the first token |
-| Prompt, 112k tokens | 6425 tok/s |
-
-| Prompt | Engram rows from the SSD | Engram rows in the RAM cache |
+| MiB | All cards | |
 |---|---|---|
-| 22k tokens | 6270 tok/s | 6340 tok/s |
-| 13k tokens | 6055 tok/s | 6185 tok/s |
-| 8k tokens | 5720 tok/s | 5950 tok/s |
-| 4k tokens | 5020 tok/s | 5320 tok/s |
-| 2k tokens | 3900 tok/s | 4350 tok/s |
+| Experts and shared experts | 145,000 | on the cards, always |
+| Attention, head, norms | 3,900 | on the cards, always; the attention on cards 0-3 |
+| DSpark's experts, 3 bits | 4,900 | the hardly ever used ones go to RAM first |
+| Token embeddings | 1,262 | go to RAM second |
+| KV, k8v4 | 4,400 at 524,288 tokens | a full copy on each of cards 0-3: 2.2 KB a token and card (fp4: 0.9 KB) |
 
-Over HTTP, first token included: 118.5k tokens 6380 tok/s, 17.9k 6340, 8.0k 5790, 5.6k 5420, 4.5k 4890, 2.5k 3700.
+The loader places everything else first, then looks at the free memory and chooses how the experts' tiles are split between card 4
+(which has no KV) and the others, and what has to stay in RAM. With k8v4:
 
-Over HTTP, prompts reach 5000 tok/s from about 5k tokens; in the test tool 4k is right on the line, and 2k stays below it. The last 2,400 or so rows of every prompt have to go through all 40 layers (the
-rows before them stop at layer 20, which is exact: later layers only keep a window of 128 rows), a layer has about 1 ms of
-transfers and waits that do not shrink with the rows, and the first Engram rows take 45 ms from the SSD.
+| `--max-seq` | In RAM |
+|---|---|
+| 65,536 | nothing |
+| 262,144 | 112 of the 384 draft experts |
+| 524,288 | 184 of the 384 draft experts, the token embeddings |
+| 600,000 | does not fit |
+
+Why these two. The kernels read them straight from RAM over PCIe, so what counts is how many bytes a token needs. The embeddings are
+10 KB a token. Of the draft experts, 117 were never picked in 4,800 tokens of a dozen prompts, and the 184 coldest got about 1 % of the
+picks. On sixteen other prompts the 524,288 setting generated 1 to 4 % slower than 65,536 where the texts were alike. The main
+experts have no such cold set: which are rare depends on the text, and the coldest ones still got 2 % of a chat's picks. The KV is
+searched and read all over at every token.
+
+## Measured (five B70, PCIe 4.0 switch, i7-13700K, stock clocks, `--max-seq 524288`, k8v4)
+
+| Decode | Result |
+|---|---|
+| One token a step, short context | 9.0 to 9.2 ms, about 110 tok/s |
+| One token a step, 131k / 262k / 520k tokens in the context | 9.4 / 9.4 / 9.6 ms, 104 tok/s or more |
+| With DSpark, greedy, test tool | 212 and 227 tok/s (3.8 and 4.2 tokens a round of 18 ms) |
+| With DSpark, over HTTP, sixteen prompts in six languages | 103 to 240 tok/s by how predictable the text is, 139 over all |
+
+| Prompt, test tool | Engram rows from the SSD | Engram rows in the RAM cache |
+|---|---|---|
+| 2,048 tokens | 4390 to 4520 tok/s | 4975 tok/s |
+| 2,560 tokens | 4130 tok/s | 4535 tok/s |
+| 3,072 tokens | 4570 tok/s | 4990 tok/s |
+| 4,096 tokens | 5600 tok/s | 6060 tok/s |
+| 8,192 tokens | 6560 tok/s | 6860 tok/s |
+| 22,528 tokens | 7140 tok/s | 7250 tok/s |
+| 131k tokens | 6840 tok/s | |
+| 262k tokens | 6120 tok/s | |
+| 520k tokens | 5420 tok/s, 96 s | |
+
+Over HTTP, first token included, rows from the SSD: 1.7k tokens 3520 tok/s, 2.8k 4370, 4.0k 5360, 5.2k 5610, 6.5k 5980, 12.8k 6900,
+23.9k 7420, 48.8k 7480, 240k 6280, 430k 5610.
+
+Prompts of less than about 3,500 tokens stay below 5000 tok/s. The last 2,400 or so rows of every prompt have to go through all 40
+layers (the rows before them stop at layer 20, which is exact: later layers only keep a window of 128 rows), and the first Engram
+rows take 40 to 50 ms from the SSD, about 36,000 reads at the drive's million a second.
 
 Quality was compared with the pipeline engine (`--pp`) of this repository on the same checkpoint: the mean negative
-log-likelihood of 255 prompt tokens is 0.842 against 0.839 (the top token agrees on 247 of 256 rows), and 47 of 48 greedy
-tokens agree when both follow the same text. This is a small sample, not a benchmark suite.
-Three facts hidden in 20k, 112k and 184k token prompts were all found. Beyond 2k tokens there is no comparison with the
+log-likelihood of 255 prompt tokens is 0.841 to 0.847 against 0.839 (the top token agrees on 249 of 256 rows or more), and 48 of 48
+greedy tokens agree when both follow the same text. This is a small sample, not a benchmark suite.
+Three facts hidden in 93k, 240k and 430k token prompts were all found. Beyond 2k tokens there is no comparison with the
 pipeline engine, only such retrieval tests.
 
 ## Layout
 
 * **Attention**: cards 0 to 3 hold 16 heads each. Card 4 holds none, which leaves it room for more expert tiles.
-* **Experts**: the 2304 hidden columns are cut in 18 tiles of 128, 4 / 4 / 4 / 3 / 3 over the cards. Every card works on every
-  expert; two sums a layer join the parts.
+* **Experts**: the 2304 hidden columns are cut in 18 tiles of 128. Three cards hold 4, two hold 3; card 4 has 4 of most experts.
+  Every card works on every expert; two sums a layer join the parts. Card 4 also routes: it has the least to do in the attention.
 * **Sums, decode**: uncached stores into the other cards' memory. A word is its own flag, so there is no host in the loop.
 * **Sums, prompts**: the copy engines carry the rows from card to card (26 GB/s out of every card at once, 2 us from one card's
-  event to the next card's queue), and no thread waits for them. The attention runs in up to three slices of rows; the sum of one
-  slice travels while the next is computed.
+  event to the next card's queue), and no thread waits for them. A layer runs in slices of rows; the sum of one slice travels while
+  the next is computed. Batches of experts whose rows are routed already run before the last slice's sum is there, and the ones
+  that the next layer needs last run last.
 * **Embeddings**: each card holds some of the columns of every token and sends them to the others at the start of a step.
 * **KV**: 4-bit E2M1 codes with one E4M3 scale per 16 values, 288 bytes for a key/value latent plus 68 for an index key. This is
   the model's own format, not a compression added here: DeepSeek's `inference/model.py` applies
   `fp4_act_quant(latent, 16, True, scale_dtype=torch.float8_e4m3fn)` before it writes `compress_kv_cache`, and trained with it.
-  One latent serves as key and value. A cache with 8-bit keys and 4-bit values would hold the same numbers in more space:
-  `tests/test_dsv41_tp5_kv_cpu.cpp` checks that for every code and scale. The 128-row windows are bf16.
+  One latent serves as key and value there. k8v4 adds the latent as 8-bit keys for the scores, 512 bytes; the values are the 4-bit
+  codes. On the short comparisons below, the two give the same scores within the noise. The 128-row windows are bf16.
+* **Index**: eight layers rank all the keys of the context. The four source layers score every key and keep the best of each
+  block of 8: the 512 best keys must be in the 512 best blocks, so the exact search looks at 4,096 keys and not at all of them.
+  Layers 24 to 36 only look at layer 20's best 2,048 blocks, as in the model, and score just those.
 * **Engram**: FP8 rows as published, read ahead of the layers that use them with io_uring, eight threads with a ring each (about
   36,000 rows of 256 bytes in 45 ms), behind a cache of a million rows.
 
@@ -104,10 +137,10 @@ pipeline engine, only such retrieval tests.
 * An uncached store of a large local buffer runs at 20 GB/s. Store as usual and let the event (host scope) flush the caches; load
   uncached only what another card wrote.
 * Pin the clock floor (`min_freq`) for microbenchmarks, or the readings vary by 30 %.
-* A 256-GRF kernel with 16 threads a group runs 64 groups at once on a B70. A batch of 65 takes as long as two batches of 64.
 * Threads of a group that share an operand miss the L1 at the same moment, and every miss goes to the L2 by itself. One
   thread that prefetches for the others doubled the dense projections. Prefetching operands that nobody shares cost speed.
 * Local memory is taken from the L1, so keep it small.
 * Stores that do not fill 64-byte lines are slow enough to dominate a kernel.
-* What is left for short prompts, in a layer of 13 ms at 2,048 rows: about 0.8 ms of waiting for the first slice of the experts' sum
-  and the last slice of the attention's. The shared expert needs no routing, so its rows could fill both gaps. It is not done.
+* The attention of a decode step reads 512 picked latents that lie all over the KV. Fetching a latent's values while its keys are scored
+  took the kernel from 28 to 13 us.
+* The 65th work-group costs as much as the next 64: cut the work so that batches come out full.

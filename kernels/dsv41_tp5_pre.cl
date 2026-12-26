@@ -25,6 +25,17 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
 // Expert tiles, 64 output columns (four strips) per thread: the staged inputs of 32 K are read once and stay in
 // registers for all four strips. acc[strip][t][r] = rows [8 t + r] . column strip `col0 / 16 + strip`.
 // ------------------------------------------------------------------------------------------------------------
+// The 16-point Hadamard transform of eight vectors at once: a product with the matrix of signs, which is one instruction of the
+// matrix engine. The butterflies of fwht16v are four register shuffles a vector. The input is rounded to fp16 first, as the
+// result is by all callers.
+inline int8 had16(const int lane) {
+    int8 b;
+    #pragma unroll
+    for (int d = 0; d < 8; ++d)
+        b[d] = as_int((ushort2)((ushort)(0x3C00 | (popcount(lane & (2 * d)) & 1) << 15), (ushort)(0x3C00 | (popcount(lane & (2 * d + 1)) & 1) << 15)));
+    return b;
+}
+inline float8 fwht16x8(const float8 v, const int8 had) { return DP(as_short8(convert_half8(v)), had, (float8)(0.0f)); }
 #define LO(R) exl3_sel_lo(R, sub_group_shuffle_xor(R, 8), ch)
 #define HI(R) exl3_sel_hi(R, sub_group_shuffle_xor(R, 8), ch)
 #define TF exl3_tile_f16_raw_from_v4
@@ -63,7 +74,10 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
     for (int y = 0; y < (R); ++y) WIDE_W(W + (size_t)((ROW) + y) * 128 + col0)
 #define WIDE_A(P) ushort16 a[MTV]; \
     _Pragma("unroll") \
-    for (int t = 0; t < MTV; ++t) a[t] = intel_sub_group_block_read_us16((global const ushort*)A + (size_t)t * stride + blk * 1024 + (P) * 256);
+    for (int t = 0; t < MTV; ++t) a[t] = WIDE_IN(t, P);
+#define WIDE_IN(T, P) intel_sub_group_block_read_us16((global const ushort*)A + (size_t)(T) * stride + blk * 1024 + (P) * 256)
+#define WIDE_IN_SLM(T, P) (ushort16)(intel_sub_group_block_read_us8((local const ushort*)A + (T) * 1024 + (P) * 256), \
+                                     intel_sub_group_block_read_us8((local const ushort*)A + (T) * 1024 + (P) * 256 + 128))
 #define WIDE_DP(S) \
     _Pragma("unroll") \
     for (int t = 0; t < MTV; ++t) acc[S][t] = DP(as_short8(a[t].lo), b0, acc[S][t]); \
@@ -74,7 +88,7 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
 #define WIDE_HALF(BITS, R, DECQ) \
     case BITS: { \
         __attribute__((opencl_unroll_hint(1))) \
-        for (int blk = 0; blk < nb; ++blk) { \
+        for (int blk = blk0; blk < nb; ++blk) { \
             __attribute__((opencl_unroll_hint(1))) \
             for (int hi = 0; hi < 2; ++hi) { \
                 uint w[NS][8]; \
@@ -85,7 +99,7 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
 #define WIDE_PAIR(BITS, R, DECP) \
     case BITS: { \
         __attribute__((opencl_unroll_hint(1))) \
-        for (int blk = 0; blk < nb; ++blk) { \
+        for (int blk = blk0; blk < nb; ++blk) { \
             __attribute__((opencl_unroll_hint(1))) \
             for (int p = 0; p < 4; ++p) { \
                 uint w[NS][8]; \
@@ -94,7 +108,12 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
                 _Pragma("unroll") for (int s = 0; s < NS; ++s) { \
                     uint8 x; x.s0 = w[s][0]; x.s1 = w[s][1]; x.s2 = w[s][2]; x.s3 = w[s][3]; x.s4 = w[s][4]; x.s5 = w[s][5]; uint v0, v1, v2, v3; int8 b0, b1; DECP(x, b0, b1) WIDE_DP(s) } } } } break;
 #define DEF_WIDE(NAME, MTV_) \
-inline void NAME(global const uint* W, global const half* A, const size_t stride, const int bits, const int nb, const int col0, const int ch, float8 acc[NS][MT]) { \
+inline void NAME(global const uint* W, global const half* A, const size_t stride, const int bits, const int blk0, const int nb, const int col0, const int ch, float8 acc[NS][MT]) { \
+    switch (bits) { WIDE_CASES default: break; } }
+// the same for K block blk0 alone, whose inputs are in local memory
+#define DEF_WIDE_SLM(NAME, MTV_) \
+inline void NAME(global const uint* W, local const half* A, const int bits, const int blk0, const int col0, const int ch, float8 acc[NS][MT]) { \
+    const int nb = blk0 + 1; \
     switch (bits) { WIDE_CASES default: break; } }
 #define WIDE_CASES \
     WIDE_HALF(3, 3, HALF_b3) WIDE_PAIR(4, 2, PAIR_b4) WIDE_HALF(5, 5, HALF_b5) WIDE_PAIR(6, 3, PAIR_b6) \
@@ -112,63 +131,6 @@ typedef struct { int e, m, p0, pad; } Chunk;
 
 // The gate and up inputs of pairs 8 g .. 8 g + 7. Grid (2 K halves, pairs / 8), local 20 sub-groups. Eight pairs a thread:
 // every store fills its cache lines.
-WGS(320) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_rot(global const ushort* xa, global const float* x2, global const ushort* nw, global const int2* pair,
-                     const int p_first, global const Exp* tab, global half* A, global float* asum, const float eps) {
-    const int g8 = get_group_id(1), kh = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), blk = kh * 20 + sg;
-    local float ls[20][16];
-    const ushort8 wn = intel_sub_group_block_read_us8(nw + blk * 128);
-    float8 v[2][8];                  // [gate, up][strip][pair]
-    float16 q = 0.0f;                // lane sums: gate of pairs 0..7, up of pairs 0..7
-    // eight pairs share an expert (pre_plan pads its rows to eights)
-    global const Exp* ex = tab + pair[p_first + g8 * 8].y;
-    const float8 s0 = vec8(ex->vec, ex->nt, VEC_SUH1 + blk), s1 = vec8(ex->vec, ex->nt, VEC_SUH3 + blk);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int row = pair[p_first + g8 * 8 + i].x;
-        float t[2][8];
-        if (row < 0) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) t[0][j] = t[1][j] = 0.0f;
-        } else {
-            const float ri = row_rinv(x2, row, eps);
-            const ushort8 x = intel_sub_group_block_read_us8(xa + (size_t)row * HD + blk * 128);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float xn = bfr(bf2f(wn[j]) * (bf2f(x[j]) * ri));
-                t[0][j] = xn * s0[j]; t[1][j] = xn * s1[j];
-                fwht16v(&t[0][j], lane); fwht16v(&t[1][j], lane);
-            }
-            fwht8s(t[0]); fwht8s(t[1]);
-        }
-        #pragma unroll
-        for (int u = 0; u < 2; ++u)
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) { const float r = convert_float(tohalf(t[u][j])); v[u][j][i] = r; q[u * 8 + i] += r; }
-    }
-    #pragma unroll
-    for (int u = 0; u < 2; ++u)
-        #pragma unroll
-        for (int j = 0; j < 8; ++j)
-        {
-            ushort8 o;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) o[i] = as_ushort(tohalf(v[u][j][i]));
-            intel_sub_group_block_write_us8((global ushort*)A + ((size_t)g8 * 2 + u) * (8 * HD) + blk * 1024 + j * 128, o);
-        }
-    float r[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) r[i] = sub_group_reduce_add(q[i]);
-    if (lane == 0)
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) ls[sg][i] = r[i];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = 0.0f;
-        for (int k = 0; k < 20; ++k) t += as_float(intel_sub_group_block_read((local const uint*)&ls[k][0]));
-        asum[(g8 * 8 + (lane & 7)) * 4 + (lane >> 3) * 2 + kh] = t;
-    }
-}
 
 // two chunk sizes: up to 32 rows (halves of a tile a thread) and up to 64 (quarters)
 #define EX(N) N
@@ -242,15 +204,17 @@ __attribute__((intel_reqd_sub_group_size(16))) kernel void tp5p_rotin(global con
     }
     const float8 s = convert_float8(as_half8(intel_sub_group_block_read_us8((global const ushort*)suh + blk * 128)));
     const ushort8 w = mode & 1 ? intel_sub_group_block_read_us8(nw + blk * 128) : (ushort8)0;
+    const int8 had = had16(lane);
     float qs = 0.0f;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         float x[8], q = 0.0f;
+        float8 z;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            x[j] = (mode & 1 ? bfr(bf2f(w[j]) * (v[r][j] * ri[r])) : v[r][j]) * s[j];
-            fwht16v(&x[j], lane);
-        }
+        for (int j = 0; j < 8; ++j) z[j] = (mode & 1 ? bfr(bf2f(w[j]) * (v[r][j] * ri[r])) : v[r][j]) * s[j];
+        z = fwht16x8(z, had);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = z[j];
         fwht8s(x);
         #pragma unroll
         for (int j = 0; j < 8; ++j) { x[j] = convert_float(tohalf(x[j])); v[r][j] = x[j]; q += x[j]; }
@@ -345,16 +309,19 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
             }
         }
     }
+    const int8 had = had16(lane);
     const float8 sv = on ? convert_float8(as_half8(intel_sub_group_block_read_us8((global const ushort*)svh + tile * 128))) : (float8)0.0f;
     #pragma unroll
     for (int t = 0; t < 4; ++t) if (t < nt8) {      // unrolled: a variable index would put the accumulators into scratch memory
     if (t) barrier(CLK_LOCAL_MEM_FENCE);
     #pragma unroll
+    for (int i = 0; i < 4; ++i) acc[t][i] = fwht16x8(acc[t][i], had);
+    #pragma unroll
     for (int r = 0; r < 8; ++r) {
         if (!on || t * 8 + r >= m) continue;
         ushort4 o;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) { float v = acc[t][i][r]; fwht16v(&v, lane); o[i] = as_ushort(tohalf(v)); }
+        for (int i = 0; i < 4; ++i) o[i] = as_ushort(tohalf(acc[t][i][r]));
         intel_sub_group_block_write_us4((local ushort*)&part[hf][r][0][0], o);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -513,6 +480,16 @@ kernel void tp5p_fnv(global const float* fn, global uint* f) {
 }
 
 // tp5_mix1 for prompt rows. Grid (NCH / 8, ceil(rows / 8)): a thread takes eight rows of one 128-column chunk.
+// the 24 mixes and |h|^2 of rows 0 .. S - 1 of a block of eight
+#define MIX_OUT(S) \
+    _Pragma("unroll") \
+    for (int r = 0; r < 8; ++r) if (r < S) { \
+        const float l1 = acc[1][r], l2 = acc[2][r]; \
+        const float x1 = sub_group_shuffle_xor(l1, 8), x2 = sub_group_shuffle_xor(l2, 8), lo0 = lane < 8 ? x1 : x2, lo1 = x2; \
+        const float s2 = sub_group_reduce_add(sq[r]); \
+        const float2 o = (float2)(acc[0][r] + lo0, lane < 8 ? l1 + lo1 : lane == 8 ? s2 : 0.0f); \
+        intel_sub_group_block_write2((global uint*)(part + (size_t)r * NCH * MIXS), as_uint2(o)); \
+    }
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float* part, const int rows) {
     const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), ch = get_group_id(0) * 8 + get_sub_group_id(), lane = get_sub_group_local_id();
@@ -535,15 +512,50 @@ kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float
             for (int s = 0; s < 3; ++s)
                 acc[s] = DPB(as_short8(a[j]), as_int8(intel_sub_group_block_read8(f + (size_t)(c * 8 + j) * 384 + s * 128)), acc[s]);
     }
+    MIX_OUT(S)
+}
+// The finished rows of a card sum: the residual update of hc_step (dsv41_tp5_util.clh) and, with f, the next sub-block's tp5p_mix1
+// while the rows are still in the registers: the residual stream is 40 KB a row and the VRAM's bandwidth is what both wait for.
+// Rows [own0, own1) of `in` are this card's own, the others were written by the copy engines. Grid (5, rows / 8).
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
+kernel void tp5p_apply(global const ushort* in, const int rows, const int own0, const int own1, global ushort* h, global const float* mix,
+                       global ushort* xa, global float* x2, global const uint* f, global float* part) {
+    const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), ch = get_group_id(0) * 8 + get_sub_group_id(), lane = get_sub_group_local_id();
+    ushort8 a[HC][8];                     // [copy][strip][row]
+    float8 sq = 0.0f;
     #pragma unroll
-    for (int r = 0; r < 8; ++r) if (r < S) {
-        // lanes 0..15 of mixes 0..15; mixes 16..23 and |h|^2 in lanes 0..8 of the second half
-        const float l1 = acc[1][r], l2 = acc[2][r];
-        const float x1 = sub_group_shuffle_xor(l1, 8), x2 = sub_group_shuffle_xor(l2, 8), lo0 = lane < 8 ? x1 : x2, lo1 = x2;
-        const float s2 = sub_group_reduce_add(sq[r]);
-        const float2 o = (float2)(acc[0][r] + lo0, lane < 8 ? l1 + lo1 : lane == 8 ? s2 : 0.0f);
-        intel_sub_group_block_write2((global uint*)(part + (size_t)r * NCH * MIXS), as_uint2(o));
+    for (int r = 0; r < 8; ++r) {
+        if (r >= S) {
+            #pragma unroll
+            for (int c = 0; c < HC; ++c)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) a[c][j][r] = 0;
+            continue;
+        }
+        const int row = r0 + r;
+        const ushort8 v = as_ushort8(row >= own0 && row < own1 ? *rowbox_at((ulong)in, row, ch) : __builtin_IB_lsc_load_global_uint4(rowbox_at((ulong)in, row, ch), 0, LD_UCUC));
+        float y[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) y[j] = bf2f(v[j]);
+        ushort8 hn[4];
+        hc_step(y, h, mix, xa, x2, row, ch, hn);
+        #pragma unroll
+        for (int c = 0; c < HC; ++c)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { a[c][j][r] = hn[c][j]; const float q = bf2f(hn[c][j]); sq[r] = fma(q, q, sq[r]); }
     }
+    if (!f) return;
+    f += (size_t)(ch * 32) * 384; part += ((size_t)r0 * NCH + ch) * MIXS;
+    float8 acc[3];
+    acc[0] = acc[1] = acc[2] = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < HC; ++c)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            #pragma unroll
+            for (int s = 0; s < 3; ++s)
+                acc[s] = DPB(as_short8(a[c][j]), as_int8(intel_sub_group_block_read8(f + (size_t)(c * 8 + j) * 384 + s * 128)), acc[s]);
+    MIX_OUT(S)
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -569,13 +581,15 @@ kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, global con
     }
 }
 
-// tp5_ixscore for prompt rows: 32 keys and eight rows a thread, so that a row's queries are read once for 32 keys. Grid (key
-// stride, ceil(rows / 8)).
+// Index scores (dsv41_tp5.cl) of rows [first, first + rows), to out[row - first][cap], and their maxima a block of 8 keys, to
+// best[row - first][cap / 8]: 32 keys and eight rows a thread, so that a row's queries are read once for 32 keys. The groups stride over
+// the keys: one recorded launch serves every length. Grid (key stride, ceil(rows / 8)).
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_ixscore(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is,
                          global const PreHdr* st, const int ratio, const int first, const int rows, const int cap, const float wscale,
-                         global ushort* out) {
+                         global ushort* out, global ushort* best) {
     const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), pos0 = st->pos0 + first + r0;
+    best += (size_t)r0 * (cap >> 3);
     q += (size_t)(first + r0) * 4096; w += (size_t)(first + r0) * 512; out += (size_t)r0 * cap;
     const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), G = get_num_groups(0);
     const int nmax = (pos0 + S) / ratio;
@@ -587,7 +601,7 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
             const uchar2 sb = intel_sub_group_block_read_uc2(is + (size_t)(k0 + g * 8) * 4);      // four scales a key
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float sc = e8m0_to_f(sub_group_shuffle(i < 4 ? sb.s0 : sb.s1, (i & 3) * 4 + (lane >> 2))) * 0x1p125f;      // as tp5_ixscore
+                const float sc = e8m0_to_f(sub_group_shuffle(i < 4 ? sb.s0 : sb.s1, (i & 3) * 4 + (lane >> 2))) * 0x1p125f;      // half of every key: scores are only ranked, and a scale of 4 fits
                 #pragma unroll
                 for (int s = 0; s < 8; ++s) kv[g][s][i] = (ushort)(as_uint(e2m1_at(c[i], s, sc)) >> 16);
             }
@@ -633,9 +647,12 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) if (lane == i) v = tot[j * 2 + (i >> 3)][i & 7];
                 const ushort b = f2bf(v);
-                o[j] = k0 + j * 16 + lane < vis ? (b & 0x8000 ? (ushort)~b : (ushort)(b | 0x8000)) : (ushort)0;
+                o[j] = k0 + j * 16 + lane < vis ? ord16(b) : (ushort)0;
             }
             intel_sub_group_block_write_us2(out + (size_t)r * cap + k0, o);
+            #pragma unroll
+            for (int i = 1; i < 8; i <<= 1) o = max(o, as_ushort2(sub_group_shuffle_xor(as_uint(o), i)));
+            if (!(lane & 7)) best[(size_t)r * (cap >> 3) + (k0 >> 3) + (lane >> 3)] = o.s0, best[(size_t)r * (cap >> 3) + (k0 >> 3) + 2 + (lane >> 3)] = o.s1;
         }
     }
 }

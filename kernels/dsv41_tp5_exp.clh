@@ -17,44 +17,122 @@ DEF_WIDE(EX(wide_full), MTV)
 #define MTV EX_PART
 DEF_WIDE(EX(wide_part), MTV)
 #undef MTV
+#pragma push_macro("WIDE_IN")
+#undef WIDE_IN
+#define WIDE_IN WIDE_IN_SLM
+#define MTV MT
+DEF_WIDE_SLM(EX(slm_full), MTV)
+#undef MTV
+#define MTV EX_PART
+DEF_WIDE_SLM(EX(slm_part), MTV)
+#undef MTV
+#pragma pop_macro("WIDE_IN")
 
 // Gate and up of the chunk's four tiles, SwiGLU, and the staged input of the down projection:
 // Act[p / 8][tile][pair][half][p & 7][16], act_sum[p][tile]. Grid (1, chunks).
+//
+// The rows' inputs are normalised, scaled for either matrix and Hadamard-transformed here, one block of 128 columns after the
+// other in local memory: staged in the VRAM they were 20 KB a row, written once and read once, a fifth of the experts' time.
 WGS(128 * EX_TH) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void EX(tp5p_gu)(global const Chunk* chunk, const int c_first, const int p_first, global const Exp* tab, global const half* A,
-                        global const float* asum, global half* Act, global float* act_sum) {
-    // the group sits on one core: its threads (tiles x gate / up x column parts) share the staged inputs through the L1
+kernel void EX(tp5p_gu)(global const Chunk* chunk, const int c_first, const int p_first, global const Exp* tab, global const int2* pair,
+                        global const ushort* xa, global const float* x2, global const ushort* nw, global half* Act, global float* act_sum, const float eps) {
+    // the group sits on one core: its threads are (tiles x gate / up x column parts), and each prepares two of the rows
     const Chunk ck = chunk[c_first + get_group_id(1)];
     const int sgi = get_sub_group_id(), th = sgi % (2 * EX_TH), tile = sgi / (2 * EX_TH), p0 = ck.p0 - p_first, m = ck.m;
     global const Exp* x = tab + ck.e;
     const int nt = x->nt, bits = x->b13;
     const int lane = get_sub_group_local_id(), ch = lane >> 3, up = th / EX_TH, part = th % EX_TH;
     const int nt8 = (m + 7) >> 3;
-    // The strips of a tile meet in local memory, eight rows at a time: local memory is taken from the L1.
-    local half meet_[4][2][8][8][16];      // [tile][gate, up][row & 7][strip]
-    local half (*meet)[8][8][16] = meet_[tile];
+    local half in[2][2][MT][1024];         // [block & 1][gate, up][row >> 3][strip][row & 7][16]
+    local float asum[MT * 8][4];           // [row][gate, up][columns 0 .. 2559, the others]
+    local uint signs[8][16];               // of had16: too many registers to keep beside the accumulators
+    if (sgi == 0) intel_sub_group_block_write8(&signs[0][0], as_uint8(had16(lane)));
+    barrier(CLK_LOCAL_MEM_FENCE);
+#define HAD as_int8(intel_sub_group_block_read8(&signs[0][0]))
     float8 acc[NS][MT];
     #pragma unroll
     for (int i = 0; i < NS; ++i)
         #pragma unroll
         for (int t = 0; t < MT; ++t) acc[i][t] = 0.0f;
-    if (tile < nt) {
+    {
+        const int t8 = sgi >> 2, r2 = (sgi & 3) * 2, mine = t8 < nt8;
+        int row[2];
+        float ri[2], q[2][2], qa[2][2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            row[i] = mine && t8 * 8 + r2 + i < m ? pair[ck.p0 + t8 * 8 + r2 + i].x : -1;
+            ri[i] = row[i] >= 0 ? row_rinv(x2, row[i], eps) : 0.0f;
+            q[i][0] = q[i][1] = qa[i][0] = qa[i][1] = 0.0f;
+        }
         global const uint* W = (global const uint*)x->w13 + (size_t)(tile * 2 + up) * (size_t)(NCH * 2 * bits * 128);
-        global const half* a = A + ((size_t)(p0 >> 3) * 2 + up) * (8 * HD);
-        if (nt8 > EX_PART) EX(wide_full)(W, a, 16 * HD, bits, NCH, part * NS * 16, ch, acc); else EX(wide_part)(W, a, 16 * HD, bits, NCH, part * NS * 16, ch, acc);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int b = 0; b < NCH; ++b) {
+            if (b == 20)
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) { qa[i][u] = q[i][u]; q[i][u] = 0.0f; }
+            if (mine) {
+                const ushort8 wn = intel_sub_group_block_read_us8(nw + b * 128);
+                const int8 had = HAD;
+                const float8 s0 = vec8(x->vec, nt, VEC_SUH1 + b), s1 = vec8(x->vec, nt, VEC_SUH3 + b);
+                ushort2 o[2][8];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    if (row[i] < 0) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) o[0][j][i] = o[1][j][i] = 0;
+                        continue;
+                    }
+                    const ushort8 xv = intel_sub_group_block_read_us8(xa + (size_t)row[i] * HD + b * 128);
+                    float t[2][8], l[2] = {0.0f, 0.0f};
+                    float8 xn;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) xn[j] = bfr(bf2f(wn[j]) * (bf2f(xv[j]) * ri[i]));
+                    const float8 z0 = fwht16x8(xn * s0, had), z1 = fwht16x8(xn * s1, had);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) { t[0][j] = z0[j]; t[1][j] = z1[j]; }
+                    fwht8s(t[0]); fwht8s(t[1]);
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) { const half h = tohalf(t[u][j]); o[u][j][i] = as_ushort(h); l[u] += convert_float(h); }
+                        q[i][u] += sub_group_reduce_add(l[u]);
+                    }
+                }
+                #pragma unroll
+                for (int u = 0; u < 2; ++u)
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) intel_sub_group_block_write_us2((local ushort*)&in[b & 1][u][t8][j * 128 + r2 * 16], o[u][j]);
+            }
+            // whoever is through here knows that all have used block b - 2, whose place the next one takes
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tile < nt) {
+                local const half* a = &in[b & 1][up][0][0];
+                if (nt8 > EX_PART) EX(slm_full)(W, a, bits, b, part * NS * 16, ch, acc); else EX(slm_part)(W, a, bits, b, part * NS * 16, ch, acc);
+            }
+        }
+        if (mine && lane == 0)
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) vstore4((float4)(qa[i][0], q[i][0], qa[i][1], q[i][1]), t8 * 8 + r2 + i, &asum[0][0]);
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
+    const int8 had = HAD;
+#undef HAD
+    // The strips of a tile meet in local memory, eight rows at a time: local memory is taken from the L1.
+    local half (*meet)[8][8][16] = (local half (*)[8][8][16])&in[0][0][0][0] + tile * 2;      // of the tile: [gate, up][row & 7][strip]
     EACH_8_ROWS {
         if (t) barrier(CLK_LOCAL_MEM_FENCE);
         const int left = min(m - t * 8, 8);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            if (tile >= nt || r >= left) continue;
-            const float d = (asum[(p0 + t * 8 + r) * 4 + up * 2] + asum[(p0 + t * 8 + r) * 4 + up * 2 + 1]) * EXL3_D_MUL1_F32;
+        if (tile < nt) {
+            float8 d;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) d[r] = r < left ? (asum[t * 8 + r][up * 2] + asum[t * 8 + r][up * 2 + 1]) * EXL3_D_MUL1_F32 : 0.0f;
             #pragma unroll
             for (int i = 0; i < NS; ++i) {
-                float v = fma(acc[i][t][r], EXL3_C_MUL1_F32, d);
-                fwht16v(&v, lane);
-                intel_sub_group_block_write_us((local ushort*)&meet[up][r][part * NS + i][0], as_ushort(tohalf(v)));
+                const float8 v = fwht16x8(fma(acc[i][t], (float8)EXL3_C_MUL1_F32, d), had);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) if (r < left) intel_sub_group_block_write_us((local ushort*)&meet[up][r][part * NS + i][0], as_ushort(tohalf(v[r])));
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -65,11 +143,12 @@ kernel void EX(tp5p_gu)(global const Chunk* chunk, const int c_first, const int 
             for (int q = 0; q < 2; ++q) { gather8(&meet[q][r][0][0], &meet[q][r][4][0], s[q]); fwht8s(s[q]); }
             const float8 h1 = vec8(x->vec, nt, VEC_TILES + tile), h3 = vec8(x->vec, nt, VEC_TILES + nt + tile), h2 = vec8(x->vec, nt, VEC_TILES + 2 * nt + tile);
             float a[8], q = 0.0f;
+            float8 z;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                a[j] = silu_f(fmin(s[0][j] * h1[j], 10.0f)) * clamp(s[1][j] * h3[j], -10.0f, 10.0f) * h2[j];
-                fwht16v(&a[j], lane);
-            }
+            for (int j = 0; j < 8; ++j) z[j] = silu_f(fmin(s[0][j] * h1[j], 10.0f)) * clamp(s[1][j] * h3[j], -10.0f, 10.0f) * h2[j];
+            z = fwht16x8(z, had);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) a[j] = z[j];
             fwht8s(a);
             #pragma unroll
             for (int j = 0; j < 8; ++j) { a[j] = convert_float(tohalf(a[j])); q += a[j]; }
@@ -99,12 +178,14 @@ kernel void EX(tp5p_down)(global const Chunk* chunk, const int c_first, const in
     {
         global const uint* W = (global const uint*)x->w2 + (size_t)tile * (size_t)(nt * 2 * bits * 128);
         global const half* a = Act + (size_t)(p0 >> 3) * 4096;
-        if (nt8 > EX_PART) EX(wide_full)(W, a, 4096, bits, nt, part * NS * 16, ch, acc); else EX(wide_part)(W, a, 4096, bits, nt, part * NS * 16, ch, acc);
+        if (nt8 > EX_PART) EX(wide_full)(W, a, 4096, bits, 0, nt, part * NS * 16, ch, acc); else EX(wide_part)(W, a, 4096, bits, 0, nt, part * NS * 16, ch, acc);
     }
     const float8 sv = vec8(x->vec, nt, VEC_SVH2 + tile);
+    const int8 had = had16(lane);
     EACH_8_ROWS {
         if (t) barrier(CLK_LOCAL_MEM_FENCE);
         const int left = min(m - t * 8, 8);
+#if NS == 4      // (few rows a chunk: the butterflies of these are faster)
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             if (r >= left) continue;
@@ -117,6 +198,21 @@ kernel void EX(tp5p_down)(global const Chunk* chunk, const int c_first, const in
                 intel_sub_group_block_write_us((local ushort*)&meet[r][part * NS + i][0], as_ushort(tohalf(v)));
             }
         }
+#else
+        float8 d = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= left) continue;
+            global const float* q = act_sum + (p0 + t * 8 + r) * 4;
+            d[r] = (q[0] + q[1] + q[2] + (nt > 3 ? q[3] : 0.0f)) * EXL3_D_MUL1_F32;
+        }
+        #pragma unroll
+        for (int i = 0; i < NS; ++i) {
+            const float8 v = fwht16x8(fma(acc[i][t], (float8)EXL3_C_MUL1_F32, d), had);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) if (r < left) intel_sub_group_block_write_us((local ushort*)&meet[r][part * NS + i][0], as_ushort(tohalf(v[r])));
+        }
+#endif
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int r = part; r < left; r += EX_TH) {
             float v[8];

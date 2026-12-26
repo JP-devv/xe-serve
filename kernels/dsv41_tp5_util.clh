@@ -173,7 +173,7 @@ inline void put_xa(const float* xv, global ushort* xa, global float* x2, const i
 // The five-card mailbox. inbox[parity 3][source 5][row SMAX][chunk NCH][16 lanes] of uint4: 256 bytes per message.
 // A word is its own flag: EMPTY until the peer's uncached store lands; the reader empties it again.
 // ------------------------------------------------------------------------------------------------------------
-enum LSC_LDCC { LD_DEF = 0, LD_UCUC = 1 };
+enum LSC_LDCC { LD_DEF = 0, LD_UCUC = 1, LD_CC = 4 };
 enum LSC_STCC { ST_DEF = 0, ST_UCUC = 1 };
 enum LSC_FS { FS_TG = 0, FS_TILE = 2 };
 enum LSC_FT { FT_NONE = 0 };
@@ -201,6 +201,7 @@ inline uint4 box_take(const ulong mine, const int par, const int src, const int 
     __builtin_IB_lsc_store_global_uint4(p, 0, (uint4)(EMPTY), ST_UCUC);
     return v;
 }
+inline ushort ord16(const ushort b) { return (b & 0x8000) ? (ushort)~b : (ushort)(b | 0x8000); }
 inline uint4 pack8(const ushort8 v) { return (uint4)(v.s0 | ((uint)v.s1 << 16), v.s2 | ((uint)v.s3 << 16), v.s4 | ((uint)v.s5 << 16), v.s6 | ((uint)v.s7 << 16)); }
 // messages of one sender a slot: rowbox[row][NCH][16] uint4
 inline global uint4* rowbox_at(const ulong b, const int row, const int ch) {
@@ -220,7 +221,7 @@ inline uint4 slot_take(global uint4* p, global int* err, const int who) {
 inline float8 unpack_h(const uint4 w) { return convert_float8(as_half8(w)); }
 
 // residual update and next input: h' = post y + comb^T h, xa = pre . h'
-inline void hc_step(const float* y, global ushort* h, global const float* mix, global ushort* xa, global float* x2, const int row, const int ch) {
+inline void hc_step(const float* y, global ushort* h, global const float* mix, global ushort* xa, global float* x2, const int row, const int ch, ushort8* hn) {
     const uint2 mw = intel_sub_group_block_read2((global const uint*)(mix + row * 32));
     const float m0 = as_float(mw.s0), m1 = as_float(mw.s1);
     float pre[4], post[4], comb[16];
@@ -228,7 +229,7 @@ inline void hc_step(const float* y, global ushort* h, global const float* mix, g
     for (int i = 0; i < 4; ++i) { pre[i] = sub_group_broadcast(m0, i); post[i] = sub_group_broadcast(m0, 4 + i); }
     #pragma unroll
     for (int i = 0; i < 16; ++i) comb[i] = i < 8 ? sub_group_broadcast(m0, 8 + i) : sub_group_broadcast(m1, i - 8);
-    ushort8 hv[4], hn[4];
+    ushort8 hv[4];
     global ushort* hp = h + (size_t)row * (HC * HD) + ch * 128;
     #pragma unroll
     for (int c = 0; c < 4; ++c) hv[c] = intel_sub_group_block_read_us8(hp + c * HD);

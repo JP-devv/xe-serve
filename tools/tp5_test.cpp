@@ -71,6 +71,17 @@ int main(int argc, char** argv) {
             }
         }
         printf("nll of the last %d tokens: %.4f\n", k - 1, nl / (k - 1));
+        for (int s : {1, 6}) {
+            std::vector<double> ms;
+            for (int j = 0; j < 40; ++j) {
+                const auto a = std::chrono::steady_clock::now();
+                m.step(tok.data() + N - s, s, N - s);
+                ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
+            }
+            std::sort(ms.begin(), ms.end());
+            printf("%d-row step at %d: median %.2f ms\n", s, N, ms[20]);
+            if (o.timed) m.print_times();
+        }
         return 0;
     }
     for (int s = 0; s < steps; ++s) if (n + s >= (int)tok.size()) tok.push_back(ref[rows - 1 + s].next < 0 ? 0 : ref[rows - 1 + s].id[0]);
