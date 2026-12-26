@@ -78,6 +78,10 @@ searched and read all over at every token.
 Over HTTP, first token included, rows from the SSD: 1.7k tokens 3520 tok/s, 2.8k 4370, 4.0k 5360, 5.2k 5610, 6.5k 5980, 12.8k 6900,
 23.9k 7420, 48.8k 7480, 240k 6280, 430k 5610.
 
+First token over HTTP (median of 8 new prompts): 57 tokens 0.12 s, 214 0.16 s, 413 0.20 s, 782 0.27 s, 1.5k 0.39 s, 3.3k 0.65 s. The next
+turn of a conversation 0.07 to 0.16 s, with 16k or 41k tokens before it. Two answers of 8,000 tokens ran at 125 and 237 tok/s without
+slowing down, the longest pause between two pieces was 32 ms.
+
 Prompts of less than about 3,500 tokens stay below 5000 tok/s. The last 2,400 or so rows of every prompt have to go through all 40
 layers (the rows before them stop at layer 20, which is exact: later layers only keep a window of 128 rows), and the first Engram
 rows take 40 to 50 ms from the SSD, about 36,000 reads at the drive's million a second.
