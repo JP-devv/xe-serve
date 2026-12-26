@@ -14,7 +14,7 @@ struct PreBatch { int c0, cn, p0, pn; };
 struct PreAcc { int b0, b1, p0, p1; size_t at, list; };      // batches [b0, b1), pairs [p0, p1)
 
 struct DeepseekV41Tp5::Impl::Pre {
-    static constexpr int PR = 2048, PB = 2048, CB = 64, KV_ALL = NL, MAXC = 2048, MAXP = PR * 7 + 8 * (E + 1), MAXB = 48;
+    static constexpr int PR = 2048, PB = 2048, CB = 64, MAXC = 2048, MAXP = PR * 7 + 8 * (E + 1), MAXB = 48;
     struct CardMem {
         void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *A2, *asum, *y, *act, *act2, *asa, *asa2, *asm2, *rs, *lists, *hdr, *cs, *tap;
         void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates, *wd, *fv;
@@ -28,6 +28,7 @@ struct DeepseekV41Tp5::Impl::Pre {
         uint16_t* emb;
         uint8_t *cod[2], *sca[2];
         int pos0 = 0, n = 0;
+        std::atomic<int> ready{0};        // 1 + Engram layers whose rows are here
         std::array<int, NL + 1> fk{}, ff{};
     } hs[2];
     int* oi;
@@ -38,7 +39,8 @@ struct DeepseekV41Tp5::Impl::Pre {
     static constexpr size_t kPair = MAXC * sizeof(PreChunk), kPw = kPair + MAXP * 8, kAt = kPw + MAXP * 4;
     std::vector<PreBatch> batches;
     std::vector<PreAcc> accs;
-    static constexpr size_t kWd = 36u << 20;      // two slots, 21 MB apart; the second holds up to 12.5 MB
+    static constexpr size_t kWd = (size_t)(PB + 32) * 4 * H;      // unpacked weights: two slots, 21 MB apart
+    size_t att_rows = 0;                  // latents that fit in the attention's scratch memory
     size_t score_bytes = kWd;
     std::atomic<int> plan_ready{0};
     std::atomic<bool> failed{false};
@@ -65,17 +67,19 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         auto& m = p.C[c];
         auto d = [&](size_t bytes) { return rt->dev(c, bytes); };
         m.h = d(R * HC * H * 2), m.xa = d(R * H * 2), m.x2 = zeros(c, R * 64 * 4), m.mp = d(R * 40 * 32 * 4);
-        m.mixa = d(R * 128), m.mixf = d(R * 128), m.one = put_new(c, one.data(), one.size() * 4), m.part = d(R * H * 4);
-        m.A = d(std::max((std::max(R, (size_t)P::PB) + 32) * 4 * H, (size_t)(cap + 16) * 1024)), m.asum = d(4 * R * 16), m.act = d((size_t)(P::PB + 32) * 1024), m.asa = d((size_t)P::PB * 16), m.asa2 = d((size_t)P::PB * 16), m.asm2 = d((size_t)P::PB * 16), m.A2 = d((size_t)(P::PB + 32) * 4 * H), m.act2 = d((size_t)(P::PB + 32) * 1024), m.rs = d(R * 512 * 4);
+        m.mixa = d(R * 128), m.mixf = d(R * 128), m.one = put_new(c, one.data(), one.size() * 4);
+        const size_t na = (std::max(R, (size_t)P::PB) + 32) * 4 * H;
+        p.att_rows = (na + R * H * 4) / 1024 - 16;
+        m.A = d(na + R * H * 4), m.part = (char*)m.A + na,      // one block: the attention's decoded latents take both
+        m.asum = d(4 * R * 16), m.act = d((size_t)(P::PB + 32) * 1024), m.asa = d((size_t)P::PB * 16), m.asa2 = d((size_t)P::PB * 16), m.asm2 = d((size_t)P::PB * 16), m.act2 = d((size_t)(P::PB + 32) * 1024), m.rs = d(R * 512 * 4);
         m.lists = d(p.lists_cap), m.hdr = d(sizeof(PreHdr) * 2 * NL), m.cs = d((2 * R + 1) * 64 * 4), m.tap = d((size_t)128 * 3 * H * 2);
         m.gate = d(R * 4), m.gates = d(R * 16), m.fv = d((size_t)3 * 40 * 32 * 384 * 4);
         // y (experts) and er (Engram rows) are never alive together with the attention buffers
         m.q = d(std::max(R * (8192 + 4096 + 8192) * 2, (size_t)P::YP * H * 2)), m.y = m.q, m.er = m.q;
-        if (c == 4) m.wd = d(P::kWd);
+        m.wd = d(P::kWd), m.A2 = m.wd;       // decoded dense weights; the second batch of the experts
         if (c < 4) {
             m.qa = d(R * QL * 2), m.kv = d(R * HD * 4), m.ckv = d(R * HD * 4), m.cg = d(R * HD * 4), m.qi = (char*)m.q + R * 8192 * 2, m.iw = m.rs;
-            m.o = (char*)m.qi + R * 4096 * 2, m.wa = m.qi, m.lat = d(R * HD * 2), m.score = d(p.score_bytes);
-            m.wd = m.score;      // decoded dense weights and index scores take turns
+            m.o = (char*)m.qi + R * 4096 * 2, m.wa = m.qi, m.lat = d(R * HD * 2), m.score = m.wd;
             m.keep = d(R * (cap / 8)), m.bk = d(p.score_bytes / 8), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
         }
         const size_t sb = (size_t)NC * 410 * 40 * 256, rb = R * 40 * 256, gb = (size_t)4 * R * 256;
@@ -99,6 +103,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
 void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end) {
     auto& s = pre->hs[set];
     s.pos0 = pos0, s.n = n;
+    const auto t0 = std::chrono::steady_clock::now();
     // need[l]: first row whose window entry of layer l can still be seen; its output is needed 127 rows later
     std::array<int, NL + 2> need{};
     need[NL] = end;
@@ -129,10 +134,14 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     for (int i = 0; i < 32; ++i) cc[2 * i] = std::cos(q * fc[i]), cc[2 * i + 1] = std::sin(q * fc[i]);
     std::vector<int64_t> er, rows((size_t)n * 24);
     hash.hash(tok, n, pos0, er);
-    for (int li = 0; li < 2 && (li ? 14 : 1) < opt.layers; ++li) {
+    for (int li = 0; li < 2; ++li) {
+        s.ready.store(li + 1, std::memory_order_release);
+        if ((li ? 14 : 1) >= opt.layers) continue;
         for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &er[((size_t)t * 2 + li) * 24], 24 * 8);
         store->fetch(li, rows.data(), rows.size(), s.cod[li], s.sca[li], n);
     }
+    s.ready.store(3, std::memory_order_release);
+    if (opt.timed_prefill) std::fprintf(stderr, "[tp5] rows %d..: prepared in %.1f ms\n", pos0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 // Sorts the routing of rows [0, n) into decode chunks (one expert, up to 32 rows) and batches of at most PB pairs and CB chunks:
@@ -250,6 +259,10 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         auto rows = [&](void* b, int f, size_t bytes) { return off(b, (size_t)f * bytes); };
         void *xf = rows(m.xa, ff, H * 2), *x2f = rows(m.x2, ff, 256), *hf = rows(m.h, ff, HC * H * 2);
         if (li >= 0) {
+            while (s.ready.load(std::memory_order_acquire) < li + 2) {
+                if (p.failed) throw std::runtime_error("tp5: the Engram rows did not arrive");
+                std::this_thread::yield();
+            }
             r.run("tp5_eg_rows", 24u * (uint32_t)n, 1, 1, s.cod[li], s.sca[li], m.er);
             r.barrier();
             r.group("tp5p_rotin", 192);
@@ -343,12 +356,14 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                     r.barrier();
                 }
             }
-            if (ra) {      // (m.A is free here)
-                const int vis = (pos0 + n) / ra;
-                r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, vis, m.A);
-                r.barrier();
+            const int vis = ra ? (pos0 + n) / ra : 0;
+            void *qf = rows(m.q, ff, 16384), *wf = rows(m.lin, ff, 1024), *tf = rows(m.topk, ff, 2048), *cf = rows(cs, ff, 256);
+            if (std::getenv("TP5_ATT4") ? ra != 0 : (size_t)vis > p.att_rows) {
+                r.run("tp5p_att4", (uint32_t)nf, 1, 1, qf, wf, src.kc, src.ks, tf, pos0 + ff, 1, y.sink, cf, m.o);
+            } else {
+                if (ra) r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, vis, m.A), r.barrier();
+                r.run("tp5p_att", (uint32_t)nf, 1, 1, qf, wf, m.A, tf, pos0 + ff, (int)(ra != 0), y.sink, cf, m.o);
             }
-            r.run("tp5p_att", (uint32_t)nf, 1, 1, rows(m.q, ff, 16384), rows(m.lin, ff, 1024), m.A, rows(m.topk, ff, 2048), pos0 + ff, (int)(ra != 0), y.sink, rows(cs, ff, 256), m.o);
             r.barrier();
             for (int g = 0; g < 2; ++g) rotin((uint16_t*)m.o + g * 4096, 8192, 4, m.x2, y.qn, y.woa[g], 8, 4, g, nf), unpack(y.woa[g], 8, 32, g);
             r.barrier();
@@ -423,38 +438,54 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
 
 // Rows [pos0, pos0 + n) of the prompt into the KV. No logits: the caller runs the prompt's last token through step().
 bool DeepseekV41Tp5::Impl::prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort) {
-    if (!pre) pre_alloc();
     auto& p = *pre;
     chunk = std::clamp(chunk, 128, (int)Pre::PR) & ~1;
     const int end = pos0 + n;
+    const auto begin = std::chrono::steady_clock::now();
     std::vector<std::pair<int, int>> cut;
     for (int a = 0; a < n; a += chunk) cut.push_back({a, std::min(chunk, n - a)});
+    // One thread prepares the chunks in order, one ahead of the cards. A chunk starts with its first Engram layer's rows: the
+    // rows of layer 14 come while the layers before it run.
     std::exception_ptr err;
     std::mutex mu;
-    std::thread ahead;
-    pre_prepare(0, tok + cut[0].first, pos0 + cut[0].first, cut[0].second, end);
-    for (size_t i = 0; i < cut.size(); ++i) {
-        if (abort && abort()) return false;
-        std::exception_ptr perr;
-        if (i + 1 < cut.size())
-            ahead = std::thread([&, i] {
-                try { pre_prepare((int)(i + 1) & 1, tok + cut[i + 1].first, pos0 + cut[i + 1].first, cut[i + 1].second, end); } catch (...) { perr = std::current_exception(); }
-            });
+    auto fail = [&] {
+        p.failed = true;
+        std::lock_guard lk(mu);
+        if (!err) err = std::current_exception();
+    };
+    std::atomic<int> done{0};
+    std::atomic<bool> stop{false};
+    p.failed = false;
+    for (auto& s : p.hs) s.ready = 0;
+    std::thread feeder([&] {
+        try {
+            for (int i = 0; i < (int)cut.size(); ++i) {
+                while (done.load(std::memory_order_acquire) < i - 1 && !stop) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                if (stop) return;
+                pre_prepare(i & 1, tok + cut[i].first, pos0 + cut[i].first, cut[i].second, end);
+            }
+        } catch (...) { fail(); }
+    });
+    bool aborted = false;
+    for (int i = 0; i < (int)cut.size() && !p.failed; ++i) {
+        if (abort && abort()) { aborted = true; break; }
+        auto& s = p.hs[i & 1];
+        while (s.ready.load(std::memory_order_acquire) < 2 && !p.failed) std::this_thread::yield();
+        if (p.failed) break;
         p.plan_ready = 0;
         std::vector<std::thread> t;
         for (int c = 0; c < NC; ++c)
-            t.emplace_back([&, c] {
-                try { pre_run((int)i & 1, c, end); } catch (...) {
-                    p.failed = true;
-                    std::lock_guard lk(mu);
-                    if (!err) err = std::current_exception();
-                }
-            });
+            t.emplace_back([&, c] { try { pre_run(i & 1, c, end); } catch (...) { fail(); } });
         for (auto& x : t) x.join();
-        if (ahead.joinable()) ahead.join();
-        if (err) std::rethrow_exception(err);
-        if (perr) std::rethrow_exception(perr);
+        while (s.ready.load(std::memory_order_acquire) < 3 && !p.failed) std::this_thread::yield();
+        s.ready = 0;
+        done.store(i + 1, std::memory_order_release);
+        if (opt.timed_prefill) std::fprintf(stderr, "[tp5] chunk %d done %.1f ms after the start\n", i, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
     }
+    stop = true;
+    feeder.join();
+    if (err) std::rethrow_exception(err);
+    if (aborted) return false;
     if (!dspark) return true;
     // the draft layers' window: the projected taps of the last 128 rows, eight at a time
     for (int a = std::max(end - 128, pos0); a < end; a += SM) {

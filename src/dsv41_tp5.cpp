@@ -711,6 +711,7 @@ struct DeepseekV41Tp5::Impl {
         for (int c = 0; c < NC; ++c) say("card " + std::to_string(c) + ": " + std::to_string(rt->cards[c].allocated / 1048576) + " MiB");
         for (int s = 1; s <= SM; ++s) record(s);
         if (dspark) record_draft();
+        pre_alloc();
         say("ready");
     }
     void load_rope(const std::string& dir);
