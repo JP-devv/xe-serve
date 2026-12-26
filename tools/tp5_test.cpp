@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
     o.engram_dirs = {argv[2]};
     o.layers = argc > 6 ? atoi(argv[6]) : 40;
     const int per = argc > 7 ? atoi(argv[7]) : 8;
+    if (getenv("TP5_SEQ")) o.max_seq_len = atoi(getenv("TP5_SEQ"));
     o.timed = getenv("TP5_TIMED") != nullptr;
     o.timed_prefill = getenv("TP5_PTIME") != nullptr;
     o.dspark = getenv("TP5_NODSPARK") == nullptr;
