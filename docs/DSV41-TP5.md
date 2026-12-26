@@ -44,9 +44,9 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 | 4k tokens | 5020 tok/s | 5320 tok/s |
 | 2k tokens | 3900 tok/s | 4350 tok/s |
 
-Over HTTP, first token included: 100.8k tokens 6420 tok/s, 17.9k 6340, 8.0k 5790, 5.7k 5340, 4.5k 4890, 2.0k 4030.
+Over HTTP, first token included: 118.5k tokens 6380 tok/s, 17.9k 6340, 8.0k 5790, 5.6k 5420, 4.5k 4890, 2.5k 3700.
 
-Prompts under 4k tokens do not reach 5000 tok/s. The last 2,400 or so rows of every prompt have to go through all 40 layers (the
+Over HTTP, prompts reach 5000 tok/s from about 5k tokens; in the test tool 4k is right on the line, and 2k stays below it. The last 2,400 or so rows of every prompt have to go through all 40 layers (the
 rows before them stop at layer 20, which is exact: later layers only keep a window of 128 rows), a layer has about 1 ms of
 transfers and waits that do not shrink with the rows, and the first Engram rows take 45 ms from the SSD.
 
