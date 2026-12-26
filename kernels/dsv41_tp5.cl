@@ -839,49 +839,51 @@ kernel void tp5_ixblocks(global const ushort* score, global const Step* st, cons
 
 // The k largest keys (ties: lower position first). mode 0: positions of the keys, ascending, then -1, to out[row][512]
 // (1: only keys of kept blocks); mode 2: flags to keep[row][block]. One work-group per row, rows from `first` on.
-WGS(1024) SGA
-kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global const Step* st, const int ratio,
-                         const int first, const int cap, const int k_req, const int mode, global int* out) {
-    const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0);
+// The threshold is found four bits at a time: every pass counts the keys at or above 15 candidates.
+SGA kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global const Step* st, const int ratio,
+                             const int first, const int cap, const int k_req, const int mode, global int* out) {
+    const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), NS = get_num_sub_groups();      // NS <= 64
     const int vis = (st->pos0 + first + r + 1) / ratio, n = mode == 2 ? (vis + 7) >> 3 : vis;
     const int stride = mode == 2 ? cap >> 3 : cap;
     global const ushort* kr = key + (size_t)r * stride;
     global uchar* kp = keep + (size_t)r * (cap >> 3);
-    local uint hist[256];
-    local uint pick[2];
+    local int at_[4][64][16];
     local int cnt[2][64];
-    const int seg = (((n + 63) >> 6) + 127) & ~127, b0 = min(n, sg * seg), b1 = min(n, b0 + seg);
+    const int seg = ((n + NS - 1) / NS + 127) & ~127, b0 = min(n, sg * seg), b1 = min(n, b0 + seg);
 #define SEL_FOR(BODY) \
     for (int p = b0; p < b1; p += 128) { \
         const ushort8 _k = intel_sub_group_block_read_us8(kr + p); \
-        for (int j = 0; j < 8; ++j) { \
+        _Pragma("unroll") for (int j = 0; j < 8; ++j) { \
             const int t = p + j * 16 + lane; \
             uint k = t < b1 ? _k[j] : 0u; \
             if (mode == 1 && k && !kp[t >> 3]) k = 0u; \
             BODY } }
-    uint thr = 0u, need = 0u;
-    int all = 0, k = 0;
-    for (int level = 0; level < 2; ++level) {
-        if (lid < 256) hist[lid] = 0u;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (level == 0) { SEL_FOR(if (k) atomic_inc(&hist[k >> 8]);) }
-        else { SEL_FOR(if (k && (k >> 8) == thr) atomic_inc(&hist[k & 255u]);) }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        const uint c = lid < 256 ? hist[255 - lid] : 0u;
-        const uint cum = work_group_scan_inclusive_add(c);
-        if (level == 0) {
-            const int fin = work_group_reduce_add((int)c);
-            k = min(k_req, fin);
-            all = k == fin;
-            if (all) break;
-            need = k;
+    int fin = 0;
+    SEL_FOR(fin += k != 0u;)
+    fin = work_group_reduce_add(fin);
+    const int k = min(k_req, fin), all = k == fin;
+    uint thr = 0u;
+    int above = 0;                        // keys at or above the top of the range [thr, thr + 16 << shift)
+    if (!all)
+        __attribute__((opencl_unroll_hint(1)))
+        for (int lv = 0; lv < 4; ++lv) {
+            const int shift = 12 - 4 * lv;
+            int c[16];
+            #pragma unroll
+            for (int d = 1; d < 16; ++d) c[d] = 0;
+            SEL_FOR(_Pragma("unroll") for (int d = 1; d < 16; ++d) c[d] += k >= thr + ((uint)d << shift);)
+            int v = 0;
+            #pragma unroll
+            for (int d = 1; d < 16; ++d) { const int q = sub_group_reduce_add(c[d]); if (lane == d) v = q; }
+            intel_sub_group_block_write((local uint*)&at_[lv][sg][0], as_uint(v));
+            barrier(CLK_LOCAL_MEM_FENCE);
+            int tot = 0;
+            for (int i = 0; i < NS; ++i) tot += as_int(intel_sub_group_block_read((local const uint*)&at_[lv][i][0]));
+            const int dg = sub_group_reduce_max(lane && tot >= k ? lane : 0);
+            if (dg < 15) above = sub_group_broadcast(tot, dg + 1);
+            thr += (uint)dg << shift;
         }
-        if (c && cum >= need && cum - c < need) { pick[0] = 255 - lid; pick[1] = cum - c; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        thr = level ? (thr << 8) | pick[0] : pick[0];
-        need -= pick[1];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    const int need = k - above;           // keys equal to the threshold to take
     int gt = 0, tie = 0;
     SEL_FOR(gt += all ? k != 0u : k > thr; tie += !all && k == thr && k;)
     gt = sub_group_reduce_add(gt);
@@ -890,17 +892,18 @@ kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global co
     barrier(CLK_LOCAL_MEM_FENCE);
     int gb = 0, tb = 0;
     for (int i = 0; i < sg; ++i) { gb += cnt[0][i]; tb += cnt[1][i]; }
-    int at = gb + min(tb, (int)need);
+    int at = gb + min(tb, need);
     global int* o = out + (size_t)(first + r) * 512;
     SEL_FOR(
         const int g = all ? k != 0u : k > thr;
         const int e = !all && k == thr && k;
-        const int take = g || (e && tb + sub_group_scan_exclusive_add(e) < (int)need);
+        if (mode == 2 || sub_group_any(g || e)) {
+        const int take = g || (e && tb + sub_group_scan_exclusive_add(e) < need);
         if (mode == 2) { if (t < b1) kp[t] = (uchar)take; }
         else { const int slot = at + sub_group_scan_exclusive_add(take); if (take) o[slot] = t; }
         at += sub_group_reduce_add(take);
-        tb += sub_group_reduce_add(e);)
-    if (mode != 2 && lid < 512 && lid >= k) o[lid] = -1;
+        tb += sub_group_reduce_add(e); })
+    if (mode != 2) for (int i = get_local_id(0); i < 512; i += NS * 16) if (i >= k) o[i] = -1;
 #undef SEL_FOR
 }
 

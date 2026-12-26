@@ -19,6 +19,8 @@ struct DeepseekV41Tp5::Impl::Pre {
         void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *A2, *asum, *y, *act, *act2, *asa, *asa2, *asm2, *rs, *lists, *hdr, *cs, *tap;
         void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates, *wd, *fv;
         void *sumbox, *rowbox, *gatebox;
+        void *emb, *cod[2], *sca[2];      // the chunk's inputs, uploaded while the chunk before it runs
+        ze_event_handle_t idle;           // the last chunk has read them
         std::unique_ptr<Rec> r;
     };
     std::array<CardMem, NC> C{};
@@ -85,6 +87,8 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         const size_t sb = (size_t)NC * 410 * 40 * 256, rb = R * 40 * 256, gb = (size_t)4 * R * 256;
         m.sumbox = rt->mailbox(c, sb), m.rowbox = rt->mailbox(c, rb), m.gatebox = rt->mailbox(c, gb);
         rt->fill(c, m.sumbox, 0xFFFFFFFFu, sb), rt->fill(c, m.rowbox, 0xFFFFFFFFu, rb), rt->fill(c, m.gatebox, 0xFFFFFFFFu, gb);
+        m.emb = d(R * H * 2), m.idle = rt->flag(c);
+        for (int i = 0; i < 2; ++i) m.cod[i] = d(R * 24 * 256), m.sca[i] = d(R * 24 * 8);
         m.r = std::make_unique<Rec>(*rt, c, opt.timed_prefill, true);
         if (dspark) {
             ingest[c] = std::make_unique<Rec>(*rt, c);
@@ -99,8 +103,9 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
     }
 }
 
-// Host half of a chunk: positions, embeddings, row ranges of every layer, Engram rows from the SSD.
-void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end) {
+// Host half of a chunk: positions, embeddings, row ranges of every layer, Engram rows from the SSD. `idle` waits until the
+// cards' upload buffers are free.
+void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, const std::function<bool()>& idle) {
     auto& s = pre->hs[set];
     s.pos0 = pos0, s.n = n;
     const auto t0 = std::chrono::steady_clock::now();
@@ -135,12 +140,20 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     std::vector<int64_t> er, rows((size_t)n * 24);
     hash.hash(tok, n, pos0, er);
     for (int li = 0; li < 2; ++li) {
-        s.ready.store(li + 1, std::memory_order_release);
-        if ((li ? 14 : 1) >= opt.layers) continue;
-        for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &er[((size_t)t * 2 + li) * 24], 24 * 8);
-        store->fetch(li, rows.data(), rows.size(), s.cod[li], s.sca[li], n);
+        const bool on = (li ? 14 : 1) < opt.layers;
+        if (on) {
+            for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &er[((size_t)t * 2 + li) * 24], 24 * 8);
+            store->fetch(li, rows.data(), rows.size(), s.cod[li], s.sca[li], n);
+        }
+        if (li == 0 && !idle()) return;
+        for (int c = 0; c < NC; ++c) {
+            auto& m = pre->C[c];
+            if (li == 0) rt->send(c, m.emb, s.emb, (size_t)n * H * 2);
+            if (on) rt->send(c, m.cod[li], s.cod[li], (size_t)n * 24 * 256), rt->send(c, m.sca[li], s.sca[li], (size_t)n * 24 * 8);
+        }
+        for (int c = 0; c < NC; ++c) rt->sent(c);
+        s.ready.store(li + 2, std::memory_order_release);
     }
-    s.ready.store(3, std::memory_order_release);
     if (opt.timed_prefill) std::fprintf(stderr, "[tp5] rows %d..: prepared in %.1f ms\n", pos0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
@@ -224,7 +237,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     // staged input of a dense projection and its tiles
     auto rotin = [&](const void* in, int stride, int mode, const void* x2, const void* nw, const Lin& w, int kbs, int ksl, int slot, int rows) {
         r.group("tp5p_rotin", (uint32_t)kbs * 16);
-        r.run("tp5p_rotin", (uint32_t)ksl, (uint32_t)rows, 1, in, stride, mode, x2, nw, (void*)w.suh, kbs, kbs * ksl, off(m.A, (size_t)slot * P::PR * H * 2), off(m.asum, (size_t)slot * P::PR * 16), kNormEps);
+        r.run("tp5p_rotin", (uint32_t)ksl, up8(rows), 1, in, stride, mode, x2, nw, (void*)w.suh, kbs, kbs * ksl, off(m.A, (size_t)slot * P::PR * H * 2), off(m.asum, (size_t)slot * P::PR * 16), rows, kNormEps);
     };
     auto gemm = [&](const Lin& w, int tiles, int slot, int kbs, int ksl, int rows, int post, const void* cs, int stride, void* out) {
         r.run("tp5p_gemm", (uint32_t)(rows + 255) / 256, (uint32_t)(tiles + 1) / 2, 1, unp(slot), (void*)w.svh, off(m.A, (size_t)slot * P::PR * H * 2), kbs * ksl, tiles, rows, post, cs, stride, out);
@@ -243,7 +256,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     r.copy(m.hdr, s.hdr, sizeof(PreHdr) * 2 * NL);
     r.copy(m.cs, s.cs, (2 * (size_t)P::PR + 1) * 256);
     r.run("tp5p_fnv", 40, 1, 1, L[0][c].fna, fv(0));
-    r.run("tp5_begin", 5u * (uint32_t)n, 1, 1, hst, B[c].st, s.emb, m.h, m.xa, m.x2, n);
+    r.run("tp5_begin", 5u * (uint32_t)n, 1, 1, hst, B[c].st, m.emb, m.h, m.xa, m.x2, n);
     r.barrier();
     void* pm = m.one;
     Src src;
@@ -263,10 +276,11 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                 if (p.failed) throw std::runtime_error("tp5: the Engram rows did not arrive");
                 std::this_thread::yield();
             }
-            r.run("tp5_eg_rows", 24u * (uint32_t)n, 1, 1, s.cod[li], s.sca[li], m.er);
+            r.run("tp5_eg_rows", 24u * (uint32_t)n, 1, 1, m.cod[li], m.sca[li], m.er);
             r.barrier();
+            if (li == 1) r.signal(m.idle);
             r.group("tp5p_rotin", 192);
-            r.run("tp5p_rotin", 4, (uint32_t)n, 1, m.er, 6144, 2, m.x2, y.nwa, (void*)y.eg.suh, 12, 48, m.A, m.asum, kNormEps);
+            r.run("tp5p_rotin", 4, up8(n), 1, m.er, 6144, 2, m.x2, y.nwa, (void*)y.eg.suh, 12, 48, m.A, m.asum, n, kNormEps);
             r.barrier();
             for (int h = 0; h < 2; ++h) {         // 63 MB of fp16: in two halves
                 Lin w = y.eg;
@@ -341,10 +355,11 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                 const int vis = (pos0 + n) / ra, st_ = std::max(1024, (vis + 1023) & ~1023);
                 const int bs = std::min(P::PR, (int)(p.score_bytes / 2 / st_) & ~7);
                 if (bs < 8) throw std::runtime_error("tp5: index scratch too small");
+                r.group("tp5_ixselect", vis > 16384 ? 512 : 256);
                 for (int f = ff; f < n; f += bs) {
                     const int k = std::min(bs, n - f);
                     void* kp = rows(m.keep, f, (size_t)st_ / 8);
-                    r.run("tp5_ixscore", (uint32_t)std::clamp(vis / 128 + 1, 1, 32), up8(k), 1, m.qi, m.iw, src.ic, src.is, ha, ra, f, k, st_, ws, m.score);
+                    r.run("tp5p_ixscore", (uint32_t)std::clamp(vis / 256 + 1, 1, 32), up8(k), 1, m.qi, m.iw, src.ic, src.is, ha, ra, f, k, st_, ws, m.score);
                     r.barrier();
                     if (l == 20) {
                         r.run("tp5_ixblocks", 4, (uint32_t)k, 1, m.score, ha, ra, f, st_, m.bk);
@@ -432,6 +447,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         pm = m.mixf;
     }
     r.barrier();
+    if (opt.layers <= 14) r.signal(m.idle);
     r.drain();
     if (*(volatile int*)err) throw std::runtime_error("tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(*(int*)err - 1));
 }
@@ -462,7 +478,16 @@ bool DeepseekV41Tp5::Impl::prefill(const int32_t* tok, int n, int pos0, int chun
             for (int i = 0; i < (int)cut.size(); ++i) {
                 while (done.load(std::memory_order_acquire) < i - 1 && !stop) std::this_thread::sleep_for(std::chrono::microseconds(100));
                 if (stop) return;
-                pre_prepare(i & 1, tok + cut[i].first, pos0 + cut[i].first, cut[i].second, end);
+                pre_prepare(i & 1, tok + cut[i].first, pos0 + cut[i].first, cut[i].second, end, [&, i] {
+                    for (auto& m : p.C) {      // the upload buffers are free once the chunk before has passed layer 14
+                        while (i && zeEventQueryStatus(m.idle) == ZE_RESULT_NOT_READY) {
+                            if (stop) return false;
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
+                        tp5::zck(zeEventHostReset(m.idle), "flag reset");
+                    }
+                    return true;
+                });
             }
         } catch (...) { fail(); }
     });

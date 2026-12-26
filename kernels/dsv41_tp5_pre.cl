@@ -12,6 +12,7 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* p, int o, enum L
 #define PF_LINE(P, ON) { if (ON) __builtin_IB_lsc_prefetch_global_uint((P), 0, (enum LSC_LDCC)4); }      // into L1 and L2
 
 #define MT 4                  // 8-row blocks per weight decode
+typedef struct { int pos0, S, pad[14]; } PreHdr;      // the head of dsv41_tp5.cl's Step
 #define MR (MT * 8)
 
 // one row's block of 128 rotated values into the staged layout
@@ -302,45 +303,76 @@ kernel void tp5p_acc(global const half* y, global const int* at, global const in
 // Dense projections. K is cut in `ksl` slices of `kbs` blocks.
 // ------------------------------------------------------------------------------------------------------------
 // Staged input of a dense projection. mode 1: bf16 rows normalised with x2 / nw   2: bf16 rows as they are
-// 3: bf16 rows normalised over their K = kbs * 128 values (ksl == 1)   4: tp5p_att's rows as they are. Grid (ksl, rows), local kbs sub-groups.
+// 3: bf16 rows normalised over their K = kbs * 128 values (ksl == 1)   4: tp5p_att's rows as they are. Grid (ksl, ceil(rows / 8)), local kbs sub-groups.
 SGA kernel void tp5p_rotin(global const ushort* in, const int in_stride, const int mode, global const float* x2, global const ushort* nw,
-                           global const half* suh, const int kbs, const int nb, global half* A, global float* asum, const float eps) {
-    const int r = get_group_id(1), ks = get_group_id(0), blk = ks * kbs + get_sub_group_id(), lane = get_sub_group_local_id();
-    global const ushort* ip = in + (size_t)r * in_stride + blk * 128;
-    float v[8], q = 0.0f;
-    if (mode == 4) {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = bf2f(ip[(lane & 7) * 16 + j * 2 + (lane >> 3)]);
-    } else {
-        const ushort8 x = intel_sub_group_block_read_us8(ip);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = bf2f(x[j]);
-    }
-    if (mode & 1) {
-        float ri;
-        if (mode == 1) {
-            ri = row_rinv(x2, r, eps);
-        } else {
+                           global const half* suh, const int kbs, const int nb, global half* A, global float* asum, const int rows, const float eps) {
+    // eight rows a thread: every store fills its cache lines
+    const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), ks = get_group_id(0), sg = get_sub_group_id(), blk = ks * kbs + sg, lane = get_sub_group_local_id();
+    local float ls[16][16];
+    in += (size_t)r0 * in_stride + blk * 128;
+    float8 v[8];                          // [row][strip]
+    float ri[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r >= S) { v[r] = 0.0f; ri[r] = 0.0f; continue; }
+        global const ushort* ip = in + (size_t)r * in_stride;
+        if (mode == 4) {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) q += v[j] * v[j];
-            ri = 1.0f / sqrt(work_group_reduce_add(q) / (float)(kbs * 128) + eps);
-            q = 0.0f;
+            for (int j = 0; j < 8; ++j) v[r][j] = bf2f(ip[(lane & 7) * 16 + j * 2 + (lane >> 3)]);
+        } else {
+            const ushort8 x = intel_sub_group_block_read_us8(ip);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[r][j] = bf2f(x[j]);
         }
-        const ushort8 w = intel_sub_group_block_read_us8(nw + blk * 128);
+        if (mode == 1) ri[r] = row_rinv(x2, r0 + r, eps);
+    }
+    if (mode == 3) {                      // the rows' own squares, over the group
+        float q = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = bfr(bf2f(w[j]) * (v[j] * ri));
+        for (int r = 0; r < 8; ++r) { const float8 y = v[r] * v[r]; const float s = sub_group_reduce_add(((y.s0 + y.s1) + (y.s2 + y.s3)) + ((y.s4 + y.s5) + (y.s6 + y.s7))); if (lane == r) q = s; }
+        intel_sub_group_block_write((local uint*)&ls[sg][0], as_uint(q));
+        barrier(CLK_LOCAL_MEM_FENCE);
+        q = 0.0f;
+        for (int i = 0; i < kbs; ++i) q += as_float(intel_sub_group_block_read((local const uint*)&ls[i][0]));
+        q = 1.0f / sqrt(q / (float)(kbs * 128) + eps);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) ri[r] = sub_group_broadcast(q, r);
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
     const float8 s = convert_float8(as_half8(intel_sub_group_block_read_us8((global const ushort*)suh + blk * 128)));
+    const ushort8 w = mode & 1 ? intel_sub_group_block_read_us8(nw + blk * 128) : (ushort8)0;
+    float qs = 0.0f;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) { v[j] *= s[j]; fwht16v(&v[j], lane); }
-    fwht8s(v);
+    for (int r = 0; r < 8; ++r) {
+        float x[8], q = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            x[j] = (mode & 1 ? bfr(bf2f(w[j]) * (v[r][j] * ri[r])) : v[r][j]) * s[j];
+            fwht16v(&x[j], lane);
+        }
+        fwht8s(x);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { x[j] = convert_float(tohalf(x[j])); v[r][j] = x[j]; q += x[j]; }
+        q = sub_group_reduce_add(q);
+        if (lane == r) qs = q;
+    }
+    global ushort* o = (global ushort*)A + (size_t)(r0 >> 3) * (size_t)(nb * 1024) + blk * 1024;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) { v[j] = convert_float(tohalf(v[j])); q += v[j]; }
-    put_rot(A + (size_t)(r >> 3) * (size_t)(nb * 1024) + blk * 1024, r, v);
-    q = work_group_reduce_add(q);
-    if (get_local_id(0) == 0) {
-        asum[r * 4 + ks] = q;
-        if (get_num_groups(0) == 1) asum[r * 4 + 1] = asum[r * 4 + 2] = asum[r * 4 + 3] = 0.0f;   // any K split may follow
+    for (int j = 0; j < 8; ++j) {
+        ushort8 h;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) h[r] = as_ushort(tohalf(v[r][j]));
+        intel_sub_group_block_write_us8(o + j * 128, h);
+    }
+    intel_sub_group_block_write((local uint*)&ls[sg][0], as_uint(qs));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float q = 0.0f;
+        for (int i = 0; i < kbs; ++i) q += as_float(intel_sub_group_block_read((local const uint*)&ls[i][0]));
+        if (lane < S) {
+            asum[(r0 + lane) * 4 + ks] = q;
+            if (get_num_groups(0) == 1) asum[(r0 + lane) * 4 + 1] = asum[(r0 + lane) * 4 + 2] = asum[(r0 + lane) * 4 + 3] = 0.0f;   // any K split may follow
+        }
     }
 }
 
@@ -629,6 +661,81 @@ kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int 
         #pragma unroll
         for (int s = 0; s < 8; ++s) o[s] = (ushort)(as_uint(e2m1_at(w, s, sc)) >> 16);
         intel_sub_group_block_write_us8(out + (size_t)id * 512 + j * 128, o);
+    }
+}
+
+// tp5_ixscore for prompt rows: 32 keys and eight rows a thread, so that a row's queries are read once for 32 keys. Grid (key
+// stride, ceil(rows / 8)).
+WGS(128) SGA
+kernel void tp5p_ixscore(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is,
+                         global const PreHdr* st, const int ratio, const int first, const int rows, const int cap, const float wscale,
+                         global ushort* out) {
+    const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), pos0 = st->pos0 + first + r0;
+    q += (size_t)(first + r0) * 4096; w += (size_t)(first + r0) * 512; out += (size_t)r0 * cap;
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), G = get_num_groups(0);
+    const int nmax = (pos0 + S) / ratio;
+    ushort2 wh[8];                        // the 32 head weights of a row
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const uint2 a = r < S ? intel_sub_group_block_read2((global const uint*)(w + (size_t)r * 512)) : (uint2)0;
+        wh[r] = (ushort2)(f2bf(as_float(a.s0) * wscale), f2bf(as_float(a.s1) * wscale));
+    }
+    for (int k0 = get_group_id(0) * 256 + sg * 32; k0 < nmax; k0 += G * 256) {
+        ushort8 kv[4][8];      // [8 keys][slot][key]
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint8 c = intel_sub_group_block_read8(ic + (size_t)(k0 + g * 8) * 16);
+            const uchar2 sb = intel_sub_group_block_read_uc2(is + (size_t)(k0 + g * 8) * 4);      // four scales a key
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float sc = e8m0_to_f(sub_group_shuffle(i < 4 ? sb.s0 : sb.s1, (i & 3) * 4 + (lane >> 2))) * 0x1p126f;
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) kv[g][s][i] = (ushort)(as_uint(e2m1_at(c[i], s, sc)) >> 16);
+            }
+        }
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < S; ++r) {
+            float8 tot[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) tot[g] = 0.0f;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int hh = 0; hh < 2; ++hh) {
+                float8 acc[4];
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) acc[g] = 0.0f;
+                global const uint* qp = (global const uint*)(q + (size_t)r * 4096) + hh * 1024;
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    const int8 b = as_int8(intel_sub_group_block_read8(qp + s * 128));
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) acc[g] = DPB(as_short8(kv[g][s]), b, acc[g]);
+                }
+                // the weighted sum over the heads (lanes): a product with one column, which every lane gets
+                const ushort ww = hh ? wh[r].s1 : wh[r].s0;
+                int8 wb;
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) wb[d] = as_int((ushort2)(sub_group_broadcast(ww, 2 * d), sub_group_broadcast(ww, 2 * d + 1)));
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    ushort8 a;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) a[i] = f2bf(fmax(acc[g][i], 0.0f));
+                    tot[g] = DPB(as_short8(a), wb, tot[g]);
+                }
+            }
+            const int vis = (pos0 + r + 1) / ratio;
+            // key 16 j + lane from its row of tot: a full cache line a store
+            ushort2 o = 0;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) if (lane == i) v = tot[j * 2 + (i >> 3)][i & 7];
+                const ushort b = f2bf(v);
+                o[j] = k0 + j * 16 + lane < vis ? (b & 0x8000 ? (ushort)~b : (ushort)(b | 0x8000)) : (ushort)0;
+            }
+            intel_sub_group_block_write_us2(out + (size_t)r * cap + k0, o);
+        }
     }
 }
 

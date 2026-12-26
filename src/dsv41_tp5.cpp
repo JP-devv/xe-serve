@@ -531,9 +531,11 @@ struct DeepseekV41Tp5::Impl {
                 if (l == 20) {
                     r.run("tp5_ixblocks", 16, s, 1, b.score, b.st, ra, 0, cap, b.bk);
                     r.barrier();
+                    r.group("tp5_ixselect", 1024);
                     r.run("tp5_ixselect", s, 1, 1, b.bk, b.keep, b.st, ra, 0, cap, 2048, 2, b.topk);
                     r.barrier();
                 }
+                r.group("tp5_ixselect", 1024);
                 r.run("tp5_ixselect", s, 1, 1, b.score, b.keep, b.st, ra, 0, cap, 512, l > 20 ? 1 : 0, b.topk);
                 r.barrier();
             }
@@ -588,7 +590,7 @@ struct DeepseekV41Tp5::Impl {
     std::unique_ptr<Pre> pre;
     std::array<std::unique_ptr<Rec>, NC> ingest;
     void pre_alloc();
-    void pre_prepare(int set, const int32_t* tok, int pos0, int n, int end);
+    void pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, const std::function<bool()>& idle);
     void pre_plan(int n);
     void pre_run(int set, int c, int end);
     bool prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort);

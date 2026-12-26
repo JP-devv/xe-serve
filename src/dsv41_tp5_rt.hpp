@@ -31,7 +31,8 @@ struct Card {
     ze_device_handle_t dev = nullptr;
     uint32_t ord = 0, bus = 0;
     ze_command_queue_handle_t q = nullptr;
-    ze_command_list_handle_t imm = nullptr;     // synchronous immediate list: uploads, small reads
+    ze_command_list_handle_t imm = nullptr;
+    ze_command_list_handle_t blt = nullptr;     // synchronous immediate list: uploads, small reads
     std::map<std::string, ze_kernel_handle_t> kern;
     uint64_t allocated = 0;
 };
@@ -83,6 +84,10 @@ public:
             zck(zeCommandQueueCreate(ctx, c.dev, &qd, &c.q), "zeCommandQueueCreate");
             qd.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
             zck(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.imm), "zeCommandListCreateImmediate");
+            for (uint32_t i = 0; i < g; ++i)
+                if ((gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) { qd.ordinal = i; break; }
+            qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+            zck(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.blt), "copy queue");
         }
     }
 
@@ -148,6 +153,21 @@ public:
         return p;
     }
     void put(int c, void* dst, const void* src, size_t n) { zck(zeCommandListAppendMemoryCopy(cards[c].imm, dst, src, n, nullptr, 0, nullptr), "upload"); }
+    // the copy engine, beside running kernels
+    void send(int c, void* dst, const void* src, size_t n) { zck(zeCommandListAppendMemoryCopy(cards[c].blt, dst, src, n, nullptr, 0, nullptr), "send"); }
+    void sent(int c) { zck(zeCommandListHostSynchronize(cards[c].blt, 20000000000ull), "sent"); }
+    ze_event_handle_t flag(int c) {      // a host-visible event
+        ze_event_pool_desc_t pd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC};
+        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        pd.count = 1;
+        ze_event_pool_handle_t pool;
+        zck(zeEventPoolCreate(ctx, &pd, 1, &cards[c].dev, &pool), "flag pool");
+        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC};
+        ed.signal = ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+        ze_event_handle_t e;
+        zck(zeEventCreate(pool, &ed, &e), "flag");
+        return e;
+    }
     void get(int c, void* dst, const void* src, size_t n) { put(c, dst, src, n); }
     void fill(int c, void* dst, uint32_t v, size_t n) { zck(zeCommandListAppendMemoryFill(cards[c].imm, dst, &v, 4, n, nullptr, 0, nullptr), "fill"); }
 };
@@ -185,6 +205,7 @@ public:
         zck(zeKernelSetGroupSize(rt_->cards[c_].kern.at(name), local, 1, 1), name);
     }
     void drain() { zck(zeCommandListHostSynchronize(cl_, 20000000000ull), "drain"); }      // live lists only
+    void signal(ze_event_handle_t e) { zck(zeCommandListAppendSignalEvent(cl_, e), "signal"); }
     void barrier() { zck(zeCommandListAppendBarrier(cl_, nullptr, 0, nullptr), "barrier"); }
     void copy(void* d, const void* s, size_t n) { zck(zeCommandListAppendMemoryCopy(cl_, d, s, n, nullptr, 0, nullptr), "copy"); }
     void close() { zck(zeCommandListClose(cl_), "close"); }
