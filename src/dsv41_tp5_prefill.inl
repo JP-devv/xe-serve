@@ -226,9 +226,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     auto sum5 = [&](int f, int k, int mute4, void* mix) {
         void *h = off(m.h, (size_t)f * HC * H * 2), *xa = off(m.xa, (size_t)f * H * 2), *x2 = off(m.x2, (size_t)f * 256);
         if (!(mute4 && c == 4)) r.run("tp5p_send", 5u * (uint32_t)k, 1, 1, m.part, k, c, p.C[0].sumbox, p.C[1].sumbox, p.C[2].sumbox, p.C[3].sumbox, p.C[4].sumbox);
-        r.barrier();
         r.run("tp5p_own", 5u * (uint32_t)((k + 4) / 5), 1, 1, m.part, k, c, mute4, m.sumbox, p.C[0].rowbox, p.C[1].rowbox, p.C[2].rowbox, p.C[3].rowbox, p.C[4].rowbox, err, h, mix, xa, x2);
-        r.barrier();
         r.run("tp5p_recv", 5u * (uint32_t)k, 1, 1, k, c, m.rowbox, err, h, mix, xa, x2);
         r.barrier();
     };

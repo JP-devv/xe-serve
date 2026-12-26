@@ -13023,7 +13023,7 @@ static int run_main(int argc, char** original_argv) {
     bool topology_tp = false;
     if (tp_size > 1) {
         topology_count = tp_size;
-        topology_tp = true;
+        topology_tp = !dsv41_tp5;      // (the shard rules of the 1 / 2 / 4 card engines)
     } else if (ep_size > 1) {
         topology_count = ep_size;
     } else if (pp_set && !pp_auto) {
