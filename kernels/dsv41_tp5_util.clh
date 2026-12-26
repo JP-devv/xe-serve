@@ -13,7 +13,6 @@
 #define CARDS 5
 #define SMAX 8               // rows per call
 #define PROWS 2048           // rows of a prompt chunk
-#define PROWS5 410           // the most of them one card owns
 #define MAXU 64
 #define MAXP 72
 

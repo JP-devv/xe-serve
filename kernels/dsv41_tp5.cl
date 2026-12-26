@@ -1231,63 +1231,44 @@ kernel void tp5p_window(global ushort* ring, global ushort* lin, const int pos0,
 }
 
 
-// The five-card sum of many rows: row r belongs to card r % 5. Three launches, so no thread waits for work that has not been
-// started everywhere: 1 the partials go to the owners, 2 the owner adds them, sends bf16 rows back and advances its own
-// rows, 3 everybody advances the others' rows. sumbox[source 5][row / 5][NCH][16] uint4, rowbox[row][NCH][16] uint4.
-inline global uint4* sumbox_at(const ulong b, const int src, const int row, const int ch) {
-    return (global uint4*)b + (((size_t)src * PROWS5 + row / 5) * NCH + ch) * 16 + get_sub_group_local_id();
-}
+// The five-card sum of rows [a, b). Every card owns a fifth of them, consecutive ones. The copy engines carry the rows from card
+// to card (src/dsv41_tp5_prefill.inl), no thread waits for them:
+//   pack    this card's partial sums as fp16                       -> each owner's inbox[source][its rows]
+//   add     the owner adds the five partials, rounds to bf16       -> everybody's rows
+//   apply   the residual update and the next input of all rows
+// What another card wrote is loaded past the caches. What a copy engine will read is stored as usual: the event that starts the
+// engine flushes the caches.
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_send(global const float* part, const int rows, const int card, const ulong b0, const ulong b1, const ulong b2,
-                      const ulong b3, const ulong b4) {
-    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH, own = row % 5;
-    if (row >= rows || own == card) return;
-    const ulong box[5] = {b0, b1, b2, b3, b4};
+kernel void tp5p_pack(global const float* part, const int rows, global ushort* out) {      // grid (5 * rows)
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
+    if (row >= rows) return;
     const float8 a = as_float8(intel_sub_group_block_read8((global const uint*)part + (size_t)row * HD + ch * 128));
     ushort8 o;
     #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = as_ushort(tohalf(a[j]));
-    __builtin_IB_lsc_store_global_uint4(sumbox_at(box[own], card, row, ch), 0, pack8(o), ST_UCUC);
+    *rowbox_at((ulong)out, row, ch) = pack8(o);
 }
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_own(global const float* part, const int rows, const int card, const int mute4, const ulong mine, const ulong r0,
-                     const ulong r1, const ulong r2, const ulong r3, const ulong r4, global int* err, global ushort* h,
-                     global const float* mix, global ushort* xa, global float* x2) {
-    // every fifth row: grid (5 * ceil(rows / 5)), eight chunks a group
-    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = (t / NCH) * 5 + card, ch = t % NCH;
+kernel void tp5p_add(global const ushort* mine, global const ushort* inbox, const int stride, const int rows, const int card, const int mute4,
+                     global ushort* out) {                                                 // grid (5 * rows)
+    const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
     if (row >= rows) return;
-    const ulong box[5] = {r0, r1, r2, r3, r4};
     float8 w[5];
     #pragma unroll
-    for (int c = 0; c < 5; ++c) {
-        if (mute4 && c == 4) { w[c] = 0.0f; continue; }
-        if (c == card) {
-            const float8 a = as_float8(intel_sub_group_block_read8((global const uint*)part + (size_t)row * HD + ch * 128));
-            half8 o;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) o[j] = tohalf(a[j]);
-            w[c] = convert_float8(o);
-        } else {
-            w[c] = unpack_h(slot_take(sumbox_at(mine, c, row, ch), err, c));
-        }
-    }
+    for (int c = 0; c < 5; ++c)
+        w[c] = mute4 && c == 4 ? (float8)0.0f
+             : unpack_h(c == card ? *rowbox_at((ulong)mine, row, ch) : __builtin_IB_lsc_load_global_uint4(rowbox_at((ulong)(inbox + (size_t)c * stride * HD), row, ch), 0, LD_UCUC));
     const float8 s = ((w[0] + w[1]) + w[4]) + (w[2] + w[3]);
-    float y[8];
     ushort8 o;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) { o[j] = f2bf(s[j]); y[j] = bf2f(o[j]); }
-    const uint4 v = pack8(o);
-    __builtin_IB_lsc_fence_global_untyped(FS_TILE, FT_NONE);      // the slots read EMPTY before their senders may go on
-    #pragma unroll
-    for (int c = 0; c < 5; ++c) if (c != card) __builtin_IB_lsc_store_global_uint4(rowbox_at(box[c], row, ch), 0, v, ST_UCUC);
-    hc_step(y, h, mix, xa, x2, row, ch);
+    for (int j = 0; j < 8; ++j) o[j] = f2bf(s[j]);
+    *rowbox_at((ulong)out, row, ch) = pack8(o);
 }
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_recv(const int rows, const int card, const ulong mine, global int* err, global ushort* h, global const float* mix,
-                      global ushort* xa, global float* x2) {
+kernel void tp5p_apply(global const ushort* in, const int rows, const int own0, const int own1, global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
-    if (row >= rows || row % 5 == card) return;
-    const ushort8 v = as_ushort8(slot_take(rowbox_at(mine, row, ch), err, row % 5));
+    if (row >= rows) return;
+    const ushort8 v = as_ushort8(row >= own0 && row < own1 ? *rowbox_at((ulong)in, row, ch) : __builtin_IB_lsc_load_global_uint4(rowbox_at((ulong)in, row, ch), 0, LD_UCUC));
     float y[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) y[j] = bf2f(v[j]);

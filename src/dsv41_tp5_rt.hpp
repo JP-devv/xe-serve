@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace tp5 {
@@ -36,7 +37,7 @@ inline void zck(ze_result_t r, const char* what) {
 
 struct Card {
     ze_device_handle_t dev = nullptr;
-    uint32_t ord = 0, bus = 0;
+    uint32_t ord = 0, copy_ord = 0, bus = 0;
     ze_command_queue_handle_t q = nullptr;
     ze_command_list_handle_t imm = nullptr;
     ze_command_list_handle_t blt = nullptr;     // synchronous immediate list: uploads, small reads
@@ -102,6 +103,7 @@ public:
             zck(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.imm), "zeCommandListCreateImmediate");
             for (uint32_t i = 0; i < g; ++i)
                 if ((gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) { qd.ordinal = i; break; }
+            c.copy_ord = qd.ordinal;
             qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
             zck(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.blt), "copy queue");
         }
@@ -192,6 +194,32 @@ public:
     // the copy engine, beside running kernels
     void send(int c, void* dst, const void* src, size_t n) { zck(zeCommandListAppendMemoryCopy(cards[c].blt, dst, src, n, nullptr, 0, nullptr), "send"); }
     void sent(int c) { zck(zeCommandListHostSynchronize(cards[c].blt, 20000000000ull), "sent"); }
+    // Events that any card's queue may signal or wait for.
+    std::vector<ze_event_handle_t> shared_events(int n, bool timed) {
+        auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
+        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | (timed ? ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP : 0u);
+        pd.count = (uint32_t)n;
+        std::vector<ze_device_handle_t> dev;
+        for (auto& c : cards) dev.push_back(c.dev);
+        ze_event_pool_handle_t pool;
+        zck(zeEventPoolCreate(ctx, &pd, (uint32_t)dev.size(), dev.data(), &pool), "event pool of all cards");
+        std::vector<ze_event_handle_t> e(n);
+        for (int i = 0; i < n; ++i) {
+            auto ed = desc<ze_event_desc_t>(ZE_STRUCTURE_TYPE_EVENT_DESC);
+            ed.index = (uint32_t)i;
+            ed.signal = ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;      // out of the card's caches: other cards and copy engines read it
+            zck(zeEventCreate(pool, &ed, &e[i]), "shared event");
+        }
+        return e;
+    }
+    ze_command_list_handle_t copy_list(int c) {      // one more queue on the card's copy engine
+        auto qd = desc<ze_command_queue_desc_t>(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC);
+        qd.ordinal = cards[c].copy_ord;
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        ze_command_list_handle_t l;
+        zck(zeCommandListCreateImmediate(ctx, cards[c].dev, &qd, &l), "copy queue");
+        return l;
+    }
     ze_event_handle_t flag(int c) {      // a host-visible event
         auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
         pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
@@ -233,13 +261,19 @@ public:
         uint32_t i = 0;
         (arg(k, i, a, name), ...);
         ze_group_count_t g{gx, gy, gz};
-        ze_event_handle_t ev = timed_ ? event(name) : nullptr;
+        ze_event_handle_t ev = std::exchange(done_, nullptr);
+        if (timed_) {
+            if (ev) ev_.push_back(ev), names_.push_back(name), lent_.push_back(true);
+            else ev = event(name);
+        }
         zck(zeCommandListAppendLaunchKernel(cl_, k, &g, ev, 0, nullptr), name);
         ++launches;
     }
     void group(const char* name, uint32_t local) {      // for kernels without a fixed work-group size
         zck(zeKernelSetGroupSize(rt_->cards[c_].kern.at(name), local, 1, 1), name);
     }
+    void done_with(ze_event_handle_t e) { done_ = e; }      // the next launch signals e when it is through
+    void await(const std::vector<ze_event_handle_t>& e) { zck(zeCommandListAppendWaitOnEvents(cl_, (uint32_t)e.size(), const_cast<ze_event_handle_t*>(e.data())), "await"); }
     void drain() { zck(zeCommandListHostSynchronize(cl_, 20000000000ull), "drain"); }      // live lists only
     void signal(ze_event_handle_t e) { zck(zeCommandListAppendSignalEvent(cl_, e), "signal"); }
     void barrier() { zck(zeCommandListAppendBarrier(cl_, nullptr, 0, nullptr), "barrier"); }
@@ -263,10 +297,11 @@ public:
             if (!i) base = t.global.kernelStart;
             out.push_back({names_[i], (double)((t.global.kernelStart - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3,
                            (double)((t.global.kernelEnd - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3});
+            if (lent_[i]) continue;
             zck(zeEventHostReset(ev_[i]), "event reset");
             if (forget) zeEventDestroy(ev_[i]);
         }
-        if (forget) ev_.clear(), names_.clear();      // (the pools stay: tests only)
+        if (forget) ev_.clear(), names_.clear(), lent_.clear(), own_ = 0;      // (the pools stay: tests only)
         return out;
     }
     int launches = 0;
@@ -279,7 +314,7 @@ private:
         ++i;
     }
     ze_event_handle_t event(const char* name) {
-        const size_t i = ev_.size();
+        const size_t i = own_++;
         if (i % 1024 == 0) {
             auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
             pd.flags = ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP | ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
@@ -291,7 +326,7 @@ private:
         ze_event_handle_t e;
         zck(zeEventCreate(pool_, &ed, &e), "event");
         ev_.push_back(e);
-        names_.push_back(name);
+        names_.push_back(name), lent_.push_back(false);
         return e;
     }
     Rt* rt_;
@@ -302,6 +337,9 @@ private:
     ze_event_pool_handle_t pool_ = nullptr;
     std::vector<ze_event_handle_t> ev_;
     std::vector<std::string> names_;
+    std::vector<bool> lent_;                 // the event belongs to somebody else
+    ze_event_handle_t done_ = nullptr;
+    size_t own_ = 0;
 };
 
 }  // namespace tp5

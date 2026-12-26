@@ -940,8 +940,6 @@ void DeepseekV41Tp5::print_prefill_times() const {
     for (int c = 0; c < NC; ++c) {
         const auto s = m_->pre->C[c].r->spans(true);
         if (c == 0 || c == 4) print_spans(s, "prefill, card " + std::to_string(c));
-        if (const char* f = std::getenv("TP5_SPANS"); f && c == 0)      // every launch: name, start, end in us
-            if (FILE* o = std::fopen(f, "w")) { for (const auto& x : s) std::fprintf(o, "%s %.1f %.1f\n", x.name.c_str(), x.t0, x.t1); std::fclose(o); }
     }
     std::printf("host: %.1f ms waiting for the routing, %.1f ms sorting it\n", m_->pre->t_wait * 1e3, m_->pre->t_route * 1e3);
     m_->pre->t_wait = m_->pre->t_route = 0;
