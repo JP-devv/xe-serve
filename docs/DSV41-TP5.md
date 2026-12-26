@@ -18,7 +18,7 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 * DSpark drafting is on by default (`--dspark 0` turns it off and frees its memory).
 * `--max-seq` up to 196608 fits next to DSpark. That leaves about 80 MiB free on cards 0-3, so nothing else can use them.
 * A prompt longer than `--max-seq` gets a 400 error; an answer that reaches it ends with `length`.
-* On the test host a GPU process that exits while `nvtop` reads its fdinfo can hang the xe driver, and the host with it. A
+* A GPU process that exits while `nvtop` reads its fdinfo can hang the xe driver and the machine (seen once, Linux 7.0). A
   preloaded library that calls `prctl(PR_SET_DUMPABLE, 0)` keeps `nvtop` away from the server.
 * Peer access between all five cards is required (resizable BAR, one PCIe switch or root complex).
 
