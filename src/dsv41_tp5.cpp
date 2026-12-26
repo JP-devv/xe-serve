@@ -88,7 +88,8 @@ std::array<int, 6> tile_cuts(int layer, int e) {
 struct DeepseekV41Tp5::Impl {
     struct Lin { uint64_t w = 0, suh = 0, svh = 0; int bits = 0, tile_words = 0; explicit operator bool() const { return w != 0; } };
     struct Kv { uint64_t win = 0; };
-    struct Src { void *kc = nullptr, *ks = nullptr, *ic = nullptr, *is = nullptr, *raw = nullptr; };
+    // latents of a source layer: fp4 codes and scales, index keys and scales, the last uncompressed rows, 8-bit keys (k8v4)
+    struct Src { void *kc = nullptr, *ks = nullptr, *ic = nullptr, *is = nullptr, *raw = nullptr, *k8 = nullptr; };
     struct LayerCard {
         void *nwa, *nwf, *fna, *fnf, *sba, *sbf, *gate, *bias, *tab, *jobs = nullptr;
         void *qn = nullptr, *kn = nullptr, *sink = nullptr, *win = nullptr, *cn = nullptr, *cwb = nullptr, *cgb = nullptr;
@@ -363,7 +364,8 @@ struct DeepseekV41Tp5::Impl {
                 y.iwk = all(c, a + "indexer.wk.weight", "BF16");
                 y.ikn = all(c, a + "indexer.k_norm.weight", "BF16");
                 const size_t n = (size_t)opt.max_seq_len / ratio_of(l) + 128;
-                y.src = {rt->dev(c, n * 256), rt->dev(c, n * 32), rt->dev(c, n * 64), rt->dev(c, n * 4), (char*)rings[c] + kWinBytes + (size_t)(l / 6) * kRawBytes};
+                y.src = {rt->dev(c, n * 256), rt->dev(c, n * 32), rt->dev(c, n * 64), rt->dev(c, n * 4), (char*)rings[c] + kWinBytes + (size_t)(l / 6) * kRawBytes, opt.keys8 ? rt->dev(c, n * 512) : nullptr};
+                if (y.src.k8) rt->fill(c, y.src.k8, 0, n * 512);
                 for (void* q : {y.src.kc, y.src.ks, y.src.ic, y.src.is}) rt->fill(c, q, 0, n * (q == y.src.kc ? 256 : q == y.src.ks ? 32 : q == y.src.ic ? 64 : 4));
             }
         }
@@ -525,7 +527,7 @@ struct DeepseekV41Tp5::Impl {
             r.run("tp5_kvwin", s, 1, 1, b.kv, 4, (int)(SM * HD), y.kn, b.st, cs, y.win, 0, WIN_RING - 1, kNormEps);
             if (y.src.kc) {
                 src = y.src;
-                r.run("tp5_latent", s, 1, 1, b.ckv, y.cwb ? 1 : 4, b.cg, y.cgb ? 1 : 4, (int)(SM * HD), y.cn, b.st, csg, ra, src.raw, b.lat, src.kc, src.ks, kNormEps);
+                r.run("tp5_latent", s, 1, 1, b.ckv, y.cwb ? 1 : 4, b.cg, y.cgb ? 1 : 4, (int)(SM * HD), y.cn, b.st, csg, ra, src.raw, b.lat, src.kc, src.ks, src.k8, kNormEps);
             }
         }
         r.run("tp5_mix2", s, 1, 1, b.mp, y.sba, b.mixa, kNormEps, kHcEps, kSinkhorn);
@@ -551,7 +553,7 @@ struct DeepseekV41Tp5::Impl {
                 r.barrier();
             }
             const int nwin = mtp ? 3 : 2, nseg = ra ? 10 : nwin;
-            r.run("tp5_attn1", (uint32_t)nseg, s, 1, b.q, y.win, src.kc, src.ks, b.topk, b.st, nwin, b.a1, b.ml);
+            r.run("tp5_attn1", (uint32_t)nseg, s, 1, b.q, y.win, src.kc, src.ks, src.k8, b.topk, b.st, nwin, b.a1, b.ml);
             r.barrier();
             r.run("tp5_attn2", 8, s, 1, b.a1, b.ml, y.sink, cs, nseg, b.o);
             r.barrier();
@@ -867,7 +869,7 @@ void DeepseekV41Tp5::restore(const Snapshot& s) {
     for (int c = 0; c < 4; ++c) m_->rt->put(c, m_->rings[c], s.data.data(), Impl::kRings);
 }
 std::string DeepseekV41Tp5::describe() const {
-    std::string s = "DeepSeek-V4.1-Flash on five cards (TP5), max_seq " + std::to_string(m_->opt.max_seq_len) + (m_->dspark ? ", DSpark" : "") + ", VRAM MiB";
+    std::string s = "DeepSeek-V4.1-Flash on five cards (TP5), max_seq " + std::to_string(m_->opt.max_seq_len) + (m_->opt.keys8 ? ", KV k8v4" : ", KV fp4") + (m_->dspark ? ", DSpark" : "") + ", VRAM MiB";
     for (const auto& c : m_->rt->cards) s += " " + std::to_string(c.allocated >> 20);
     return s;
 }

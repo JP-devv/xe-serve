@@ -759,10 +759,11 @@ kernel void tp5_kvwin(global const float* part, const int P, const int part_stri
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_latent(global const float* kv, const int Pk, global const float* sc, const int Ps, const int part_stride,
                        global const ushort* nw, global const Step* st, global const float* csg, const int ratio, global float* raw,
-                       global ushort* lat, global uchar* kc, global uchar* ks, const float eps) {
+                       global ushort* lat, global uchar* kc, global uchar* ks, global char* k8, const float eps) {
     const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), pos = st->pos0 + r;
     const int d = sg * 32 + 2 * lane;
     local float red[16];
+    local char key[512];
     float2 v = parts2(kv, Pk, part_stride, (size_t)r * 512 + d);
     if (ratio == 2) {
         const float2 g = parts2(sc, Ps, part_stride, (size_t)r * 512 + d);
@@ -792,8 +793,16 @@ kernel void tp5_latent(global const float* kv, const int Pk, global const float*
     const uint sb = min(f_to_e4m3(fmax(h, 6.0f * 0x1p-9f) / 6.0f), 71u);      // 3.75, a value of 22.5: e2m1_at's product ends at 4
     const float s = e4m3_to_f(sb);
     const size_t g = pos / ratio;
-    kc[g * 256 + (d >> 1)] = (uchar)(f_to_e2m1(clamp(v.s0 / s, -6.0f, 6.0f)) | (f_to_e2m1(clamp(v.s1 / s, -6.0f, 6.0f)) << 4));
+    const uint2 e = (uint2)(f_to_e2m1(clamp(v.s0 / s, -6.0f, 6.0f)), f_to_e2m1(clamp(v.s1 / s, -6.0f, 6.0f)));
+    kc[g * 256 + (d >> 1)] = (uchar)(e.s0 | (e.s1 << 4));
     if (!(lane & 7)) ks[g * 32 + (d >> 4)] = (uchar)sb;
+    if (k8) {                             // the 8-bit keys, in the order the scores read them: k8[block of 128][strip 8][lane 16]
+        const int at = (d & ~127) + (d & 7) * 16 + ((d & 127) >> 3);
+        key[at] = (char)e2m1_x2(e.s0);
+        key[at + 16] = (char)e2m1_x2(e.s1);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 2) intel_sub_group_block_write4((global uint*)(k8 + g * 512 + sg * 256), intel_sub_group_block_read4((local const uint*)(key + sg * 256)));
+    }
 }
 
 // Index key of every completed group: wk . latent, norm, RoPE, fp4 (64 B codes + 4 B e8m0 scales).
@@ -893,17 +902,18 @@ __attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixselect(global c
     const int vis = (st->pos0 + first + r + 1) / ratio, n = mode == 2 ? (vis + 7) >> 3 : vis;
     const int stride = mode == 2 ? cap >> 3 : cap;
     global const ushort* kr = key + (size_t)r * stride;
-    global uchar* kp = keep + (size_t)r * (cap >> 3);
+    global ushort* kp = (global ushort*)(keep + (size_t)r * (((cap + 1023) >> 10) << 4));      // a bit for every block of 8 latents; whole chunks
     local int at_[4][64][16];
     local int cnt[2][64];
     const int seg = ((n + NS - 1) / NS + 127) & ~127, b0 = min(n, sg * seg), b1 = min(n, b0 + seg);
 #define SEL_FOR(BODY) \
     for (int p = b0; p < b1; p += 128) { \
         const ushort8 _k = intel_sub_group_block_read_us8(kr + p); \
+        const uint _m = mode == 1 ? kp[p >> 7] : 0u; \
         _Pragma("unroll") for (int j = 0; j < 8; ++j) { \
             const int t = p + j * 16 + lane; \
             uint k = t < b1 ? _k[j] : 0u; \
-            if (mode == 1 && k && !kp[t >> 3]) k = 0u; \
+            if (mode == 1 && !((_m >> ((t & 127) >> 3)) & 1u)) k = 0u; \
             BODY } }
     int fin = 0;
     SEL_FOR(fin += k != 0u;)
@@ -946,7 +956,7 @@ __attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixselect(global c
         const int e = !all && k == thr && k;
         if (mode == 2 || sub_group_any(g || e)) {
         const int take = g || (e && tb + sub_group_scan_exclusive_add(e) < need);
-        if (mode == 2) { if (t < b1) kp[t] = (uchar)take; }
+        if (mode == 2) { const uint bits = sub_group_ballot(take).s0; if (!lane) kp[t >> 4] = (ushort)bits; }
         else { const int slot = at + sub_group_scan_exclusive_add(take); if (take) o[slot] = t; }
         at += sub_group_reduce_add(take);
         tb += sub_group_reduce_add(e); })
@@ -980,8 +990,9 @@ inline ushort4 kv_part4(global const ushort* win, global const uint* kc, global 
     return o;
 }
 
+// k8: 8-bit keys for the scores (the values stay 4-bit); null: the 4-bit latents serve as both
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5_attn1(global const ushort* q, global const ushort* win, global const uint* kc, global const uchar* ks,
+kernel void tp5_attn1(global const ushort* q, global const ushort* win, global const uint* kc, global const uchar* ks, global const uchar* k8,
                       global const int* topk, global const Step* st, const int nwin, global float* part, global float* ml) {
     const int seg = get_group_id(0), r = get_group_id(1), sg = get_sub_group_id(), lane = get_sub_group_local_id();
     // causal window: the row and the 127 before it; a draft block (nwin == 3) sees the 128 rows before it and all of itself
@@ -1010,7 +1021,7 @@ kernel void tp5_attn1(global const ushort* q, global const ushort* win, global c
     for (int j = 0; j < 4; ++j) {
         ushort8 kv[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) kv[i] = kv_part8(win, kc, ks, in_win, max(id4[i], 0), j, lane);
+        for (int i = 0; i < 4; ++i) kv[i] = in_win || !k8 ? kv_part8(win, kc, ks, in_win, max(id4[i], 0), j, lane) : key_part8(k8, ks, max(id4[i], 0), j, lane);
         #pragma unroll
         for (int s = 0; s < 8; ++s)
             sc = DPB(as_short4((ushort4)(kv[0][s], kv[1][s], kv[2][s], kv[3][s])), as_int8(intel_sub_group_block_read8(qp + (j * 8 + s) * 128)), sc);

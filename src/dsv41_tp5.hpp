@@ -20,6 +20,7 @@ struct Tp5Options {
     bool timed_prefill = false;
     bool dspark = true;
     bool embed_vram = true;     // token embeddings on the cards when they fit
+    bool keys8 = true;          // KV as k8v4: 8-bit keys beside the 4-bit values; false: the model's fp4 latents serve as both
 };
 
 class DeepseekV41Tp5 {

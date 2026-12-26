@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 //
-// Prompt attention of dsv41_tp5_pre.cl. ATT_NAME: the kernel's name; ATT_FP4: the latents are fp4 codes and scales (kc, ks)
-// instead of decoded rows (kvd).
+// Prompt attention of dsv41_tp5_pre.cl. ATT_NAME: the kernel's name. ATT_FP4 0: decoded keys (kvk) and values (kvd), which may be
+// the same rows; 1: fp4 latents (kc, ks) serve as both; 2: 8-bit keys (k8) for the scores, fp4 values.
 #ifndef AT_G
 #define AT_G 5                // groups of 8 rows a thread scores: window, then latents
 // strips 4 (h & 1) .. + 3 of block h >> 1 of a latent
@@ -14,6 +14,14 @@ inline ushort4 att_fp4(global const uint* kc, global const uchar* ks, const int 
     for (int s = 0; s < 4; ++s) o[s] = (ushort)(as_uint(e2m1_at(w, s, sc)) >> 16);
     return o;
 }
+inline ushort4 att_key8(global const uchar* k8, global const uchar* ks, const int id, const int h, const int lane) {
+    const char4 c = as_char4(intel_sub_group_block_read_uc4(k8 + (size_t)id * 512 + h * 64));
+    const float sc = key_scale(ks, id, h >> 1, lane);
+    ushort4 o;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) o[s] = (ushort)(as_uint(convert_float(c[s]) * sc) >> 16);
+    return o;
+}
 #endif
 
 // One row a group: 128 window rows and, with picks, up to 512 latents. Scores: a thread takes 8 window rows and 32 latents
@@ -22,9 +30,9 @@ inline ushort4 att_fp4(global const uint* kc, global const uchar* ks, const int 
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void ATT_NAME(global const ushort* q, global const ushort* win,
 #if ATT_FP4
-                     global const uint* kc, global const uchar* ks,
+                     global const uint* kc, global const uchar* ks, global const uchar* k8,
 #else
-                     global const ushort* kvd,
+                     global const ushort* kvd, global const ushort* kvk,
 #endif
                      global const int* topk, const int pos0,
                      const int picks, global const float* sink, global const float* csr, global ushort* out) {
@@ -62,7 +70,7 @@ kernel void ATT_NAME(global const ushort* q, global const ushort* win,
             ok[8 + i] = id[i] >= 0;
             id[i] = max(id[i], 0);
 #if !ATT_FP4
-            row[8 + i] = kvd + (size_t)id[i] * 512;
+            row[8 + i] = kvk + (size_t)id[i] * 512;
 #endif
         }
         more = ok[8];                     // picks are packed
@@ -71,7 +79,9 @@ kernel void ATT_NAME(global const ushort* q, global const ushort* win,
     #pragma unroll
     for (int g = 0; g < AT_G; ++g) sc[g] = 0.0f;
 #define AT_LD(G) ushort4 k##G[8]; _Pragma("unroll") for (int i = 0; i < 8; ++i) k##G[i] = intel_sub_group_block_read_us4(row[(G) * 8 + i] + h * 64);
-#if ATT_FP4
+#if ATT_FP4 == 2
+#define AT_LK(G) ushort4 k##G[8]; _Pragma("unroll") for (int i = 0; i < 8; ++i) k##G[i] = att_key8(k8, ks, id[(G) * 8 - 8 + i], h, lane);
+#elif ATT_FP4
 #define AT_LK(G) ushort4 k##G[8]; _Pragma("unroll") for (int i = 0; i < 8; ++i) k##G[i] = att_fp4(kc, ks, id[(G) * 8 - 8 + i], h, lane);
 #else
 #define AT_LK(G) AT_LD(G)

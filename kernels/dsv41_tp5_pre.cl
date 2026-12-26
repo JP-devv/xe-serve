@@ -553,7 +553,8 @@ kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float
 // ------------------------------------------------------------------------------------------------------------
 // Grid (ceil(n / 16)): a latent a thread.
 WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int n, global ushort* out) {
+kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, global const uchar* k8, const int n, global ushort* out,
+                       global ushort* keys) {
     const int id = get_group_id(0) * 16 + get_sub_group_id(), lane = get_sub_group_local_id();
     if (id >= n) return;
     #pragma unroll
@@ -564,6 +565,7 @@ kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int 
         #pragma unroll
         for (int s = 0; s < 8; ++s) o[s] = (ushort)(as_uint(e2m1_at(w, s, sc)) >> 16);
         intel_sub_group_block_write_us8(out + (size_t)id * 512 + j * 128, o);
+        if (k8) intel_sub_group_block_write_us8(keys + (size_t)id * 512 + j * 128, key_part8(k8, ks, id, j, lane));
     }
 }
 
@@ -645,4 +647,9 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
 #undef ATT_FP4
 #define ATT_NAME tp5p_att4
 #define ATT_FP4 1
+#include "dsv41_tp5_att.clh"
+#undef ATT_NAME
+#undef ATT_FP4
+#define ATT_NAME tp5p_att84
+#define ATT_FP4 2
 #include "dsv41_tp5_att.clh"

@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
     o.timed = getenv("TP5_TIMED") != nullptr;
     o.timed_prefill = getenv("TP5_PTIME") != nullptr;
     o.dspark = getenv("TP5_NODSPARK") == nullptr;
+    o.keys8 = getenv("TP5_FP4") == nullptr;
     DeepseekV41Tp5 m(argv[1], o);
     if (const char* lg = getenv("TP5_LONG")) {      // no reference: rate of a long prompt and the nll of its last 256 tokens, prompt path against 8-row steps
         const int N = std::min(atoi(lg), (int)tok.size()), k = 256, p0 = N - k;

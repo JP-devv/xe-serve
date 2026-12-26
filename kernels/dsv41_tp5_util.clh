@@ -50,6 +50,20 @@ inline float e2m1_at(const uint w, const int s, const float sc126) {
     const uint t = w >> (4 * s);
     return as_float(((t & 7u) << 22) | ((t & 8u) << 28)) * sc126;
 }
+// twice the value of an E2M1 code: 0 1 2 3 4 6 8 12, an 8-bit key under half the scale
+inline int e2m1_x2(const uint c) { const int m = (int)((0xC8643210u >> ((c & 7u) * 4)) & 15u); return c & 8u ? -m : m; }
+// strips 0..N-1 of 8-bit keys as bf16 (exact: 4 bits of integer, 4 of scale)
+inline float key_scale(global const uchar* ks, const int id, const int j, const int lane) {
+    return e4m3_to_f(ks[(size_t)id * 32 + j * 8 + (lane >> 1)]) * 0.5f;
+}
+inline ushort8 key_part8(global const uchar* k8, global const uchar* ks, const int id, const int j, const int lane) {
+    const char8 c = as_char8(intel_sub_group_block_read_uc8(k8 + (size_t)id * 512 + j * 128));
+    const float sc = key_scale(ks, id, j, lane);
+    ushort8 o;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) o[s] = (ushort)(as_uint(convert_float(c[s]) * sc) >> 16);
+    return o;
+}
 
 inline half tohalf(float f) { return convert_half(clamp(f, -65504.0f, 65504.0f)); }
 

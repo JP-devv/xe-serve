@@ -94,7 +94,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         if (c < 4) {
             m.qa = d(R * QL * 2), m.kv = d(R * HD * 4), m.ckv = d(R * HD * 4), m.cg = d(R * HD * 4), m.qi = (char*)m.q + R * 8192 * 2, m.iw = m.rs;
             m.o = (char*)m.qi + R * 4096 * 2, m.wa = m.qi, m.lat = d(R * HD * 2), m.score = m.A;
-            m.keep = d(R * (cap / 8)), m.bk = d(p.score_bytes / 8), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
+            m.keep = d(R * ((size_t)(cap + 1023) / 1024 * 16)), m.bk = d(p.score_bytes / 8), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
         }
         const size_t rb = R * 40 * 256, gb = (size_t)4 * R * 256;
         m.inbox = rt->mailbox(c, (size_t)NC * P::IN5 * H * 2), m.sbuf = d(rb), m.p2p = rt->copy_list(c);
@@ -497,7 +497,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                     if (y.ckv) gemm(y.ckv, u.ckv, 4, 0, 10, 4, ns, 3, cs, HD, m.ckv);
                     if (y.cgate) gemm(y.cgate, u.cg, 4, 1, 10, 4, ns, 3, cs, HD, m.cg);
                     r.barrier();
-                    r.run("tp5_latent", (uint32_t)ns, 1, 1, m.ckv, 1, m.cg, 1, 0, y.cn, hs, cg, ra, src.raw, m.lat, src.kc, src.ks, kNormEps);
+                    r.run("tp5_latent", (uint32_t)ns, 1, 1, m.ckv, 1, m.cg, 1, 0, y.cn, hs, cg, ra, src.raw, m.lat, src.kc, src.ks, src.k8, kNormEps);
                     r.barrier();
                     r.run("tp5_ixkey", (uint32_t)ns, 1, 1, m.lat, y.iwk, y.ikn, hs, cg, ra, src.ic, src.is, kNormEps);
                 }
@@ -525,7 +525,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                     r.group("tp5_ixselect", all > 16384 ? 512 : 256);
                     for (int f = as; f < hi; f += bs) {
                         const int k = std::min(bs, hi - f);
-                        void* kp = rows(m.keep, f, (size_t)st_ / 8);
+                        void* kp = rows(m.keep, f, (size_t)st_ / 64);
                         r.run("tp5p_ixscore", (uint32_t)std::clamp(vis / 256 + 1, 1, 32), up8(k), 1, m.qi, m.iw, src.ic, src.is, ha, ra, f, k, st_, ws, m.score);
                         r.barrier();
                         if (l == 20) {
@@ -540,11 +540,12 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                 }
                 const int vis = ra ? (pos0 + hi) / ra : 0;
                 void *qf = rows(m.q, as, 16384), *wf = rows(m.lin, as, 1024), *tf = rows(m.topk, as, 2048), *cf = rows(cs, as, 256);
-                if ((size_t)vis > p.att_rows) {
-                    r.run("tp5p_att4", (uint32_t)na, 1, 1, qf, wf, src.kc, src.ks, tf, pos0 + as, 1, y.sink, cf, m.o);
+                if ((size_t)vis > (src.k8 ? p.att_rows / 2 : p.att_rows)) {
+                    r.run(src.k8 ? "tp5p_att84" : "tp5p_att4", (uint32_t)na, 1, 1, qf, wf, src.kc, src.ks, src.k8, tf, pos0 + as, 1, y.sink, cf, m.o);
                 } else {
-                    if (ra) r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, vis, m.A), r.barrier();
-                    r.run("tp5p_att", (uint32_t)na, 1, 1, qf, wf, m.A, tf, pos0 + as, (int)(ra != 0), y.sink, cf, m.o);
+                    void* keys = src.k8 ? rows(m.A, (int)(p.att_rows / 2), 1024) : m.A;
+                    if (ra) r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, src.k8, vis, m.A, keys), r.barrier();
+                    r.run("tp5p_att", (uint32_t)na, 1, 1, qf, wf, m.A, keys, tf, pos0 + as, (int)(ra != 0), y.sink, cf, m.o);
                 }
                 beside(2);
                 r.barrier();

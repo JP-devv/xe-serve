@@ -10560,6 +10560,7 @@ static void print_usage() {
         "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
         "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card.\n"
         "                                       --max-concurrent 1 and no vision only.\n"
+        "                                       DeepSeek-V4.1 --tp 5: k8v4 (default) or fp4, the model's own latents as keys and values.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>] [--swarm-row-alloc uniform|dp]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
@@ -12457,6 +12458,10 @@ static int run_main(int argc, char** original_argv) {
         // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
     }
+    if (dsv41_tp5 && kv_quant_explicit && kv_quant_str != "k8v4" && kv_quant_str != "fp4")
+        throw std::runtime_error("deepseek_v41 --tp 5 keeps its KV as --kv-quant k8v4 (default) or fp4 (got " + kv_quant_str + ")");
+    const bool tp5_keys8 = kv_quant_str != "fp4";
+    if (dsv41_tp5) kv_quant_str = "bf16";      // (the rules below are for the other engines' caches)
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
     if (qwen3_hybrid_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8))) {
@@ -13626,6 +13631,7 @@ static int run_main(int argc, char** original_argv) {
             to.engram_dirs = engram_dirs;
             to.max_seq_len = max_seq;
             to.dspark = !dspark_set || dspark_k > 0;
+            to.keys8 = tp5_keys8;
             xe2::DeepseekV41Tp5Pipe pipe(model_dir, to);
             return run_ds(pipe);
         }
