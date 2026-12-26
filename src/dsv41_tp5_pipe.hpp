@@ -68,7 +68,9 @@ public:
         info_ = DsDsparkProposeInfo{};
         const int pos = acc_start + n_acc, B = cfg_.dspark_block_size, k = std::clamp(draft_k, 1, B);
         if (pos + B > max_seq_) return;
-        DsConfGate gate = ds_conf_gate(false, std::getenv("XE_DSPARK_CONF"), std::getenv("XE_DSPARK_CONF_CUM"), std::getenv("XE_DSPARK_CONF_TEMP"));
+        // A drafted row costs 1.3 ms of a step and 0.3 ms to draft, a token about 6 ms: drafts less likely than 0.3 to be kept do not pay.
+        const char* cum = std::getenv("XE_DSPARK_CONF_CUM");
+        DsConfGate gate = ds_conf_gate(false, std::getenv("XE_DSPARK_CONF"), cum && *cum ? cum : "0.3", std::getenv("XE_DSPARK_CONF_TEMP"));
         e_.draft_begin(next, pos);
         info_.blocks = 1;
         int prev = next;

@@ -31,7 +31,10 @@ constexpr int H = 5120, HC = 4, I = 2304, E = 384, TOPK = 6, NC = 5, SM = 8, NL 
 constexpr int QL = 1280, OL = 1024, HD = 512, WIN_RING = 256;
 constexpr float kNormEps = 1e-20f, kHcEps = 1e-6f;
 constexpr int kSinkhorn = 20;
-constexpr size_t kVramSpare = (size_t)72 << 20;      // left free on a card: the recorded launches take 25 to 50 MiB of it later
+// Left free on a card. The recorded launches take 25 to 50 MiB of it later. Any other program that opens the compute driver takes 186 MiB of
+// every card while it runs, xpu-smi too: without room for that the kernel driver moves this engine's buffers out in the middle of its launches,
+// and that has most likely been what left all cards and the machine stuck once (Linux 7.0).
+constexpr size_t kVramSpare = (size_t)256 << 20;
 
 // Device structures (kernels/dsv41_tp5.cl)
 struct Exp { uint64_t w13, w2, vec; uint16_t b13, b2, nt, t0; };
@@ -84,8 +87,9 @@ std::array<int, 6> tile_cuts(int layer, int e, double three4) {
 }
 
 // The draft layers' experts from the least used on (layer * 128 + expert), counted over 4,800 generated tokens of a dozen prompts in seven
-// languages, code, mathematics and prose. The first 117 were never picked, the first 160 by one pick in 300, all of these by one in 25. A long
-// context takes their place on the cards: they stay in system memory, where the kernels read them when a draft does pick one.
+// languages, code, mathematics and prose. The first 117 were never picked, the first 160 by one pick in 300, the first 232 by one in 25, all of
+// these by one in 4. A long context takes their place on the cards, and the router then picks among the others. Reading them from system memory
+// instead costs a draft more time than its better guesses save (150 against 158 tok/s with 256 of them). The main model checks every draft.
 constexpr uint16_t kIdleDrafts[] = {
     1, 10, 12, 18, 25, 37, 40, 44, 55, 91, 116, 127, 128, 130, 136, 137, 141, 142, 143, 144, 145, 148, 150, 157, 161, 168,
     170, 178, 182, 187, 195, 197, 200, 209, 212, 214, 215, 216, 220, 221, 222, 223, 227, 232, 233, 234, 235, 245, 247, 255,
@@ -95,8 +99,11 @@ constexpr uint16_t kIdleDrafts[] = {
     201, 211, 365, 84, 151, 171, 174, 176, 188, 219, 9, 94, 120, 213, 164, 162, 343, 52, 303, 252, 112, 121, 125, 248, 375,
     236, 333, 104, 132, 266, 53, 140, 305, 327, 22, 114, 107, 175, 204, 317, 29, 270, 301, 350, 368, 32, 122, 166, 315, 119,
     230, 336, 73, 135, 82, 48, 309, 65, 224, 100, 238, 64, 366, 41, 229, 253, 20, 111, 231, 246, 30, 35, 191, 16, 76, 105,
-    185, 13, 217, 205, 115, 78, 79, 156, 244, 192, 228, 243, 239, 269, 80, 165, 39, 62, 376, 51, 38, 28, 46, 190, 251, 67, 42,
-    75, 129, 54, 50, 59, 158, 58};
+    185, 13, 217, 205, 115, 78, 79, 156, 244, 192, 228, 243, 239, 269, 80, 165, 39, 62, 376, 51, 38, 28, 46, 190, 251, 67,
+    42, 75, 129, 54, 50, 59, 158, 58, 106, 90, 98, 167, 254, 139, 149, 15, 272, 196, 49, 108, 118, 57, 66, 71, 89, 153, 349,
+    322, 218, 113, 169, 11, 74, 147, 26, 63, 102, 173, 88, 203, 277, 7, 77, 267, 352, 163, 271, 83, 21, 60, 6, 17, 340, 133,
+    126, 14, 273, 354, 27, 283, 367, 101, 207, 307, 70, 34, 177, 0, 24, 261, 2, 194, 323, 344, 4, 138, 295, 56, 23, 110,
+    225, 294, 155, 160, 96, 250, 338, 383, 93, 99, 68, 181, 180, 123, 339, 154};
 constexpr int kIdleN = sizeof(kIdleDrafts) / sizeof(kIdleDrafts[0]);
 
 }  // namespace
@@ -138,7 +145,7 @@ struct DeepseekV41Tp5::Impl {
     // DSpark's Markov embedding: a quarter of the tokens on each of cards 0..3.
     bool emb_vram = false;              // the token embeddings are on the cards, not in system memory
     double three4 = 0.30;               // see tile_cuts
-    int idle_drafts = 0;                // kIdleDrafts in system memory
+    int idle_drafts = 0;                // kIdleDrafts left out
     std::array<int, NL + NM> n_exp{};
     std::array<int, NC + 1> emb0{};
     std::array<void*, NC> etab{}, ebox{}, mtab{}, mrow{};
@@ -241,9 +248,9 @@ struct DeepseekV41Tp5::Impl {
         const int s13 = l >= NL ? 6 : b13, s2 = l >= NL ? 6 : b2;
         return {(size_t)nt * 2 * exl3_supertile_words(H, 128, s13) * 4, (size_t)40 * exl3_supertile_words(nt * 128, 128, s2) * 4, ((size_t)(120 + 3 * nt) * (128 + 8) + 63) & ~size_t(63)};
     }
-    bool in_ram(int l, int e) const { return l >= NL && e < ME && std::find(kIdleDrafts, kIdleDrafts + idle_drafts, (l - NL) * ME + e) != kIdleDrafts + idle_drafts; }
+    bool left_out(int l, int e) const { return l >= NL && e < ME && std::find(kIdleDrafts, kIdleDrafts + idle_drafts, (l - NL) * ME + e) != kIdleDrafts + idle_drafts; }
     // What the experts and the token embeddings may take beside everything else, which is on the cards by now: their split over the cards, and
-    // what must stay in system memory for the context's sake: the idle draft experts first, then the embeddings.
+    // what must go for the context's sake: the idle draft experts are left out first, then the embeddings stay in system memory.
     void plan_memory() {
         struct Size { int l, e; std::array<size_t, 2> w, v; };      // of 3 and of 4 tiles
         std::vector<Size> all;
@@ -278,7 +285,7 @@ struct DeepseekV41Tp5::Impl {
             for (; idle_drafts < to; ++idle_drafts)
                 for (const auto& z : all)
                     if (z.l == NL + kIdleDrafts[idle_drafts] / ME && z.e == kIdleDrafts[idle_drafts] % ME)
-                        for (int g = 0; g < G; ++g) each(z, g, [&](int c, int k) { need[g][c] -= (long)z.w[k]; });
+                        for (int g = 0; g < G; ++g) each(z, g, [&](int c, int k) { need[g][c] -= (long)(z.w[k] + z.v[k]); });
         };
         emb_vram = opt.embed_vram;
         const int most = dspark ? kIdleN : 0, few = std::min(most, 160);
@@ -289,45 +296,47 @@ struct DeepseekV41Tp5::Impl {
             else throw std::runtime_error("tp5: no room for a context of " + std::to_string(opt.max_seq_len) + " tokens");
         }
         for (int c = 0; c <= NC; ++c) emb0[c] = c < NC ? c * emb0[1] : 40;
+        const float never = -1e9f;
+        for (int k = 0; k < idle_drafts; ++k)
+            for (int c = 0; c < NC; ++c) put(c, (float*)L[NL + kIdleDrafts[k] / ME][c].bias + kIdleDrafts[k] % ME, &never, 4);
     }
     void load_experts(int l, const std::string& pref, int n_exp, const std::string& shared, void** tabs, uint8_t* const* stage) {
-        struct Meta { int b13, b2; std::array<int, 6> cut; bool ram; };
+        struct Meta { int b13, b2; std::array<int, 6> cut; bool out; };
         const bool u3 = l >= NL;
         std::vector<Meta> m(n_exp + 1);
         std::vector<std::array<Exp, NC>> tab(n_exp + 1);
         std::array<size_t, NC> need{};
-        size_t need_ram = 0;
         auto name = [&](int e) { return e < n_exp ? pref + std::to_string(e) : shared; };
         for (int e = 0; e <= n_exp; ++e) {
             const std::string p = name(e);
             const auto &t1 = st.get(p + ".w1.trellis"), &t3 = st.get(p + ".w3.trellis"), &t2 = st.get(p + ".w2.trellis");
-            m[e] = {(int)t1.shape[2] / 8, (int)t2.shape[2] / 8, tile_cuts(l, e, three4), in_ram(l, e)};
+            m[e] = {(int)t1.shape[2] / 8, (int)t2.shape[2] / 8, tile_cuts(l, e, three4), left_out(l, e)};
             if (t3.shape != t1.shape || t1.shape[0] != H / 16 || t1.shape[1] != I / 16 || t2.shape[0] != I / 16 || t2.shape[1] != H / 16)
                 throw std::runtime_error("tp5: unexpected expert shape at " + p);
+            if (m[e].out) continue;
             for (int c = 0; c < NC; ++c) {
                 const int nt = m[e].cut[c + 1] - m[e].cut[c];
                 Exp& x = tab[e][c];
                 x.b13 = (uint16_t)m[e].b13, x.b2 = (uint16_t)m[e].b2, x.nt = (uint16_t)nt, x.t0 = (uint16_t)m[e].cut[c];
                 const auto [z13, z2, zv] = expert_bytes(l, m[e].b13, m[e].b2, nt);
-                size_t& w = m[e].ram ? need_ram : need[c];
-                x.w13 = w, w += z13;
-                x.w2 = w, w += z2;
+                x.w13 = need[c], need[c] += z13;
+                x.w2 = need[c], need[c] += z2;
                 x.vec = need[c], need[c] += zv;
                 if (u3 && (m[e].b13 != 8 || m[e].b2 != 8)) throw std::runtime_error("tp5: draft experts are expected at 4 bits");
             }
         }
         std::array<uint64_t, NC> base{};
         for (int c = 0; c < NC; ++c) base[c] = (uint64_t)rt->dev(c, need[c]);
-        uint8_t* ram = need_ram ? (uint8_t*)rt->host(need_ram) : nullptr;
         // The draft layers' experts only decide how many drafts are accepted: 3 bits instead of 4 (tp5_requant).
         constexpr size_t kTmp = 8u << 20;
         std::array<void*, NC> tmp{};
         std::array<std::unique_ptr<Rec>, NC> live;
         std::array<std::mutex, NC> lmu;
         if (u3)
-            for (int c = 0; c < NC; ++c) tmp[c] = rt->dev(c, 2 * kTmp), live[c] = std::make_unique<Rec>(*rt, c, false, true);
+            for (int c = 0; c < NC; ++c) tmp[c] = rt->dev(c, kTmp), live[c] = std::make_unique<Rec>(*rt, c, false, true);
         const auto sz = tab;      // offsets in the pools
         parallel(n_exp + 1, kLoadThreads, [&](int w, int e) {
+            if (m[e].out) return;
             const std::string p = name(e);
             const uint16_t* t1 = (const uint16_t*)st.get(p + ".w1.trellis").data;
             const uint16_t* t3 = (const uint16_t*)st.get(p + ".w3.trellis").data;
@@ -351,7 +360,7 @@ struct DeepseekV41Tp5::Impl {
                     for (int g = 0; g < (k < 3 ? 40 : nt); ++g, q += 128, hd += 2) pack_signs((const uint16_t*)v[k] + (k < 3 ? g : t0 + g) * 128, q, hd);
                 q = (uint8_t*)hd;
                 const size_t wb = (size_t)((uint8_t*)o - stage[w]), all_ = (size_t)(q - stage[w]);
-                const uint64_t bw = m[e].ram ? (uint64_t)ram : base[c], w13 = bw + sz[e][c].w13, w2_ = bw + sz[e][c].w2, vec = base[c] + sz[e][c].vec;
+                const uint64_t w13 = base[c] + sz[e][c].w13, w2_ = base[c] + sz[e][c].w2, vec = base[c] + sz[e][c].vec;
                 if (!u3) {
                     put(c, (void*)w13, stage[w], all_);
                 } else {
@@ -359,19 +368,15 @@ struct DeepseekV41Tp5::Impl {
                     std::lock_guard lk(lmu[c]);
                     put(c, tmp[c], stage[w], wb);
                     put(c, (void*)vec, stage[w] + wb, all_ - wb);
-                    const auto [z13, z2, zv] = expert_bytes(l, m[e].b13, m[e].b2, nt);
-                    char* o13 = m[e].ram ? (char*)tmp[c] + kTmp : (char*)w13;
-                    char* o2 = m[e].ram ? o13 + z13 : (char*)w2_;
-                    live[c]->run("tp5_requant", 2u * nt, 1, 1, tmp[c], 40, o13, (void*)(vec + vh + 120 * 8), 1, nt);
-                    live[c]->run("tp5_requant", 40, 1, 1, (char*)tmp[c] + (size_t)nt * 2 * w1 * 4, nt, o2, (void*)(vec + vh + 80 * 8), 0, nt);
-                    if (m[e].ram) live[c]->barrier(), live[c]->copy((void*)w13, o13, z13), live[c]->copy((void*)w2_, o2, z2);
+                    live[c]->run("tp5_requant", 2u * nt, 1, 1, tmp[c], 40, (void*)w13, (void*)(vec + vh + 120 * 8), 1, nt);
+                    live[c]->run("tp5_requant", 40, 1, 1, (char*)tmp[c] + (size_t)nt * 2 * w1 * 4, nt, (void*)w2_, (void*)(vec + vh + 80 * 8), 0, nt);
                     live[c]->drain();
                     x.b13 = x.b2 = 70;
                 }
                 x.w13 = w13, x.w2 = w2_, x.vec = vec;
             }
         });
-        if (u3) for (int c = 0; c < NC; ++c) rt->free(c, tmp[c], 2 * kTmp);
+        if (u3) for (int c = 0; c < NC; ++c) rt->free(c, tmp[c], kTmp);
         for (int c = 0; c < NC; ++c) {
             std::vector<Exp> t(n_exp + 1);
             for (int e = 0; e <= n_exp; ++e) t[e] = tab[e][c];
@@ -840,7 +845,7 @@ struct DeepseekV41Tp5::Impl {
         }
         for (auto p : stage) rt->free_host(p);
         place_embeddings();
-        if (idle_drafts) say(std::to_string(idle_drafts) + " of the " + std::to_string(NM * ME) + " draft experts, the ones hardly ever used, stay in system memory");
+        if (idle_drafts) say(std::to_string(idle_drafts) + " of the " + std::to_string(NM * ME) + " draft experts, the ones hardly ever used, are left out for the context");
         if (!emb_vram) say("token embeddings stay in system memory");
         for (int c = 0; c < NC; ++c) say("card " + std::to_string(c) + ": " + std::to_string(rt->cards[c].allocated >> 20) + " MiB, " + std::to_string(rt->vram_free(c) >> 20) + " MiB free");
         for (int s = 1; s <= SM; ++s) record(s);
@@ -998,10 +1003,9 @@ bool DeepseekV41Tp5::prefill(const int32_t* tokens, int n, int pos0, int chunk, 
     return true;
 }
 std::string DeepseekV41Tp5::placement() const {
-    std::string s;
-    if (m_->idle_drafts) s = std::to_string(m_->idle_drafts) + " of the " + std::to_string(NM * ME) + " draft experts, hardly ever used";
-    if (!m_->emb_vram) s += (s.empty() ? "" : ", and ") + std::string("the token embeddings");
-    return s.empty() ? "every weight on the cards" : "every weight on the cards but " + s + ", in system memory";
+    std::string s = m_->emb_vram ? "every weight on the cards" : "every weight on the cards but the token embeddings, in system memory";
+    if (m_->idle_drafts) s += ", " + std::to_string(m_->idle_drafts) + " of the " + std::to_string(NM * ME) + " draft experts, hardly ever used, left out";
+    return s;
 }
 int DeepseekV41Tp5::last_rows() const { return m_->last_S; }
 bool DeepseekV41Tp5::has_dspark() const { return m_->dspark; }
