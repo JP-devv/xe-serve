@@ -8,6 +8,9 @@
 // and asum[row][K slice] holds the sum of a row's rotated values over one K slice (the mul1 affine needs it).
 #include "dsv41_tp5_util.clh"
 
+void __builtin_IB_lsc_prefetch_global_uint(const __global uint* p, int o, enum LSC_LDCC c);
+#define PF_LINE(P, ON) { if (ON) __builtin_IB_lsc_prefetch_global_uint((P), 0, (enum LSC_LDCC)4); }      // into L1 and L2
+
 #define MT 4                  // 8-row blocks per weight decode
 #define MR (MT * 8)
 
@@ -299,15 +302,21 @@ kernel void tp5p_acc(global const half* y, global const int* at, global const in
 // Dense projections. K is cut in `ksl` slices of `kbs` blocks.
 // ------------------------------------------------------------------------------------------------------------
 // Staged input of a dense projection. mode 1: bf16 rows normalised with x2 / nw   2: bf16 rows as they are
-// 3: bf16 rows normalised over their K = kbs * 128 values (ksl == 1). Grid (ksl, rows), local kbs sub-groups.
+// 3: bf16 rows normalised over their K = kbs * 128 values (ksl == 1)   4: tp5p_att's rows as they are. Grid (ksl, rows), local kbs sub-groups.
 SGA kernel void tp5p_rotin(global const ushort* in, const int in_stride, const int mode, global const float* x2, global const ushort* nw,
                            global const half* suh, const int kbs, const int nb, global half* A, global float* asum, const float eps) {
     const int r = get_group_id(1), ks = get_group_id(0), blk = ks * kbs + get_sub_group_id(), lane = get_sub_group_local_id();
-    const ushort8 x = intel_sub_group_block_read_us8(in + (size_t)r * in_stride + blk * 128);
+    global const ushort* ip = in + (size_t)r * in_stride + blk * 128;
     float v[8], q = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] = bf2f(x[j]);
-    if (mode != 2) {
+    if (mode == 4) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = bf2f(ip[(lane & 7) * 16 + j * 2 + (lane >> 3)]);
+    } else {
+        const ushort8 x = intel_sub_group_block_read_us8(ip);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = bf2f(x[j]);
+    }
+    if (mode & 1) {
         float ri;
         if (mode == 1) {
             ri = row_rinv(x2, r, eps);
@@ -354,15 +363,16 @@ kernel void tp5p_unpack(global const uint* w, const int tile_words, const int bi
     }
 }
 
-// post 0: bf16 rows out[r][stride]   1: attention queries (RoPE, DPAS layout of tp5p_attn)   2: index queries (RoPE, fp4)
+// post 0: bf16 rows out[r][stride]   1: attention queries (RoPE)   2: index queries (RoPE, fp4, DPAS layout of tp5_ixscore)
 //      3: fp32 rows. A thread takes 32 rows of half a tile; a work-group (one core) 256 rows of two tiles, so that its
-//      threads share both operands through the L1. Grid (ceil(tiles / 2), ceil(rows / 256)).
+//      threads share both operands through the L1. Grid (ceil(rows / 256), ceil(tiles / 2)).
 WGS(512) SGA
 kernel void tp5p_gemm(global const uint* W, global const half* svh, global const half* A, const int nb, const int tiles, const int rows,
                       const int post, global const float* cs, const int stride, global void* out) {
+    const int gt = get_group_id(1), gr = get_group_id(0);
     const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), hf = (sg >> 3) & 1, rb = sg & 7;
-    const int tile = get_group_id(0) * 2 + (sg >> 4), r0 = get_group_id(1) * 256 + rb * 32, m = min(rows - r0, 32);
-    const int nt8 = min((min(rows - (int)get_group_id(1) * 256, 32) + 7) >> 3, 4);      // of the group's first rows: the barriers must agree
+    const int tile = gt * 2 + (sg >> 4), r0 = gr * 256 + rb * 32, m = min(rows - r0, 32);
+    const int nt8 = min((min(rows - gr * 256, 32) + 7) >> 3, 4);      // of the group's first rows: the barriers must agree
     local half part_[2][8][2][8][4][16];
     local half (*part)[8][4][16] = part_[sg >> 4][rb];
     const int on = tile < tiles && m > 0;
@@ -376,8 +386,19 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
         global const ushort* ap = (global const ushort*)A + (size_t)(r0 >> 3) * as;
         global const uint* wp = W + (size_t)(tile * 8 + hf * 4) * as;
         const int t2 = m > 8, t3 = m > 16, t4 = m > 24;      // short blocks: do not read past the staged rows
+        // One thread of those that share an operand fetches it into the L1, eight steps ahead. Without that they all miss at the
+        // same moment, every miss goes to the L2 by itself, and the loop runs at half the speed.
         __attribute__((opencl_unroll_hint(1)))
         for (int k = 0; k < nb * 8; ++k) {
+            const int kp = min(k + 8, nb * 8 - 1);
+            if (rb == (k & 7)) {
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) PF_LINE(wp + (size_t)s * as + kp * 128 + lane * 16, lane < 8)
+            }
+            if ((sg >> 3) == (k & 3)) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) PF_LINE((global const uint*)(ap + (size_t)t * as + kp * 128) + lane * 16, lane < 4)
+            }
             short8 a[4];
             a[0] = as_short8(intel_sub_group_block_read_us8(ap + k * 128));
             a[1] = as_short8(intel_sub_group_block_read_us8(ap + t2 * as + k * 128));
@@ -417,14 +438,7 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
         }
         #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] = bfr(v[j] * sv[j]);
-        if (post == 0) {
-            ushort8 o;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) o[j] = f2bf(v[j]);
-            intel_sub_group_block_write_us8((global ushort*)out + (size_t)row * stride + tile * 128, o);
-            continue;
-        }
-        if (post == 2 || (tile & 3) == 3) {
+        if (post == 2 || (post == 1 && (tile & 3) == 3)) {
             global const uint* c = (global const uint*)cs + (size_t)row * 64;     // (cos, sin) of 32 pairs: 4 strips of 8 pairs
             const float4 a = as_float4(intel_sub_group_block_read4(c));           // element j: words 16 j + lane
             #pragma unroll
@@ -434,18 +448,23 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
                 v[4 + j] = bfr(rope_lane(v[4 + j], lane, cv, sn));
             }
         }
-        if (post == 2) {
+        if (post < 2) {
+            ushort8 o;
             #pragma unroll
-            for (int j = 0; j < 8; j += 2) {
+            for (int j = 0; j < 8; ++j) o[j] = f2bf(v[j]);
+            intel_sub_group_block_write_us8((global ushort*)out + (size_t)row * stride + tile * 128, o);
+            continue;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
                 const float amax = fmax(sub_group_reduce_max(fmax(fabs(v[j]), fabs(v[j + 1]))), 6.0f * 0x1p-126f);
                 const float sc = pow2_ceil(amax * (1.0f / 6.0f));
                 v[j] = e2m1_at(f_to_e2m1(clamp(v[j] / sc, -6.0f, 6.0f)), 0, 0x1p126f) * sc;
                 v[j + 1] = e2m1_at(f_to_e2m1(clamp(v[j + 1] / sc, -6.0f, 6.0f)), 0, 0x1p126f) * sc;
-            }
         }
         // column d = 16 j + lane: slot d & 7, dim-in-slot d >> 3 = 2 j + (lane >> 3)
         const int ds = lane & 7, hf = lane >> 3;
-        const int slot = post == 1 ? (tile & 3) * 8 + ds : (tile >> 4) * 8 + ds, h = post == 1 ? tile >> 2 : tile & 15;
+        const int slot = (tile >> 4) * 8 + ds, h = tile & 15;
         global ushort* o = (global ushort*)out + (size_t)row * stride + (slot * 128 + h) * 2 + hf;
         #pragma unroll
         for (int j = 0; j < 8; ++j) o[j * 32] = f2bf(v[j]);
@@ -589,5 +608,164 @@ kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float
         const float s2 = sub_group_reduce_add(sq[r]);
         const float2 o = (float2)(acc[0][r] + lo0, lane < 8 ? l1 + lo1 : lane == 8 ? s2 : 0.0f);
         intel_sub_group_block_write2((global uint*)(part + (size_t)r * NCH * MIXS), as_uint2(o));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Attention of prompt rows. The visible compressed latents are first decoded to bf16 rows; within a block of 128 the values
+// stand as in the window rows: slot d & 7, then d >> 3.
+// ------------------------------------------------------------------------------------------------------------
+// Grid (ceil(n / 16)): a latent a thread.
+WGS(256) SGA
+kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int n, global ushort* out) {
+    const int id = get_group_id(0) * 16 + get_sub_group_id(), lane = get_sub_group_local_id();
+    if (id >= n) return;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint w = intel_sub_group_block_read(kc + (size_t)id * 64 + j * 16);
+        const float sc = e4m3_to_f(ks[(size_t)id * 32 + j * 8 + (lane >> 1)]) * 0x1p126f;
+        ushort8 o;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) o[s] = (ushort)(as_uint(e2m1_at(w, s, sc)) >> 16);
+        intel_sub_group_block_write_us8(out + (size_t)id * 512 + j * 128, o);
+    }
+}
+
+// One row a group: 128 window rows and, with picks, up to 512 latents. Scores: a thread takes 8 window rows and 32 latents
+// for all heads, 64 values at a time, so the queries are read once. Values: a thread takes 32 of the 512 for all heads.
+// q[row][head 16][512] bf16; win[row - pos0 + 128][512]; out[row][head][512], ordered like the window rows.
+#define AT_G 5                // groups of 8 rows a thread scores: window, then latents
+WGS(256) SGA
+kernel void tp5p_att(global const ushort* q, global const ushort* win, global const ushort* kvd, global const int* topk, const int pos0,
+                     const int picks, global const float* sink, global const float* csr, global ushort* out) {
+    const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), pos = pos0 + r;
+    local uint slm[40 * 128];             // the queries as pairs [strip 32][pair 8][head], later the weights [group 40][head][16] bf16
+    local float ms[16][16];
+    {
+        global const ushort* qh = q + (size_t)r * 8192 + sg * 512;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const ushort8 v = intel_sub_group_block_read_us8(qh + j * 128);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const ushort hi = sub_group_shuffle_xor(v[i], 8);
+                if (lane < 8) slm[((j * 8 + lane) * 8 + i) * 16 + sg] = (uint)v[i] | ((uint)hi << 16);
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // rows this thread scores
+    global const ushort* row[AT_G * 8];
+    int ok[AT_G * 8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int n = sg * 8 + i;
+        ok[i] = pos - 127 + n >= 0;
+        row[i] = win + (size_t)(ok[i] ? r + 1 + n : r + 128) * 512;
+    }
+    int more = 0;
+    if (picks) {
+        const uint2 t = intel_sub_group_block_read2((global const uint*)topk + (size_t)r * 512 + sg * 32);
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int id = as_int(sub_group_broadcast(i < 16 ? t.s0 : t.s1, i & 15));
+            ok[8 + i] = id >= 0;
+            row[8 + i] = kvd + (size_t)max(id, 0) * 512;
+        }
+        more = ok[8];                     // picks are packed
+    }
+    float8 sc[AT_G];
+    #pragma unroll
+    for (int g = 0; g < AT_G; ++g) sc[g] = 0.0f;
+#define AT_LD(G) ushort4 k##G[8]; _Pragma("unroll") for (int i = 0; i < 8; ++i) k##G[i] = intel_sub_group_block_read_us4(row[(G) * 8 + i] + h * 64);
+#define AT_DP(G) sc[G] = DPB(as_short8((ushort8)(k##G[0][s], k##G[1][s], k##G[2][s], k##G[3][s], k##G[4][s], k##G[5][s], k##G[6][s], k##G[7][s])), b, sc[G]);
+    if (more) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int h = 0; h < 8; ++h) {
+            AT_LD(0) AT_LD(1) AT_LD(2) AT_LD(3) AT_LD(4)
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int8 b = as_int8(intel_sub_group_block_read8(slm + (h * 4 + s) * 128));
+                AT_DP(0) AT_DP(1) AT_DP(2) AT_DP(3) AT_DP(4)
+            }
+        }
+    } else {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int h = 0; h < 8; ++h) {
+            AT_LD(0)
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int8 b = as_int8(intel_sub_group_block_read8(slm + (h * 4 + s) * 128));
+                AT_DP(0)
+            }
+        }
+    }
+    float mx = -1e30f;
+    #pragma unroll
+    for (int g = 0; g < AT_G; ++g)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sc[g][i] = (g == 0 || more) && ok[g * 8 + i] ? sc[g][i] * 0.04419417382415922f : -INFINITY;
+            mx = fmax(mx, sc[g][i]);
+        }
+    intel_sub_group_block_write((local uint*)&ms[sg][0], as_uint(mx));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = -1e30f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) m = fmax(m, as_float(intel_sub_group_block_read((local const uint*)&ms[i][0])));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    local ushort* ps = (local ushort*)slm;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < AT_G; ++g) if (g == 0 || picks)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int n = g ? 128 + sg * 32 + (g - 1) * 8 + i : sg * 8 + i;
+            const float p = exp(sc[g][i] - m);
+            sum += p;
+            ps[((n >> 4) * 16 + lane) * 16 + (n & 15)] = f2bf(p);
+        }
+    intel_sub_group_block_write((local uint*)&ms[sg][0], as_uint(sum));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float den = exp(as_float(intel_sub_group_block_read((global const uint*)sink)) - m);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) den += as_float(intel_sub_group_block_read((local const uint*)&ms[i][0]));
+    // values: strips 2 sp, 2 sp + 1 of block j
+    const int j = sg >> 2, sp = sg & 3, at = j * 128 + sp * 32;
+    float8 acc[2][2];
+    acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = 0.0f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int g = 0; g < (picks ? 40 : 8); ++g) {
+        ushort2 v[16];
+        if (g < 8) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int n = g * 16 + i;
+                v[i] = intel_sub_group_block_read_us2(win + (size_t)(pos - 127 + n >= 0 ? r + 1 + n : r + 128) * 512 + at);
+            }
+        } else {
+            const int t = as_int(intel_sub_group_block_read((global const uint*)topk + (size_t)r * 512 + (g - 8) * 16));
+            if (sub_group_broadcast(t, 0) < 0) break;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] = intel_sub_group_block_read_us2(kvd + (size_t)max(sub_group_broadcast(t, i), 0) * 512 + at);
+        }
+        int8 b0, b1;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) { b0[d] = as_int((ushort2)(v[2 * d].s0, v[2 * d + 1].s0)); b1[d] = as_int((ushort2)(v[2 * d].s1, v[2 * d + 1].s1)); }
+        #pragma unroll
+        for (int hg = 0; hg < 2; ++hg) {
+            const short8 a = as_short8(intel_sub_group_block_read_us8(ps + (g * 2 + hg) * 128));
+            acc[hg][0] = DPB(a, b0, acc[hg][0]);
+            acc[hg][1] = DPB(a, b1, acc[hg][1]);
+        }
+    }
+    float c = 1.0f, sn = 0.0f;
+    if (j == 3 && lane >= 8) { const float2 cs = vload2((lane - 8) * 4 + sp, csr + (size_t)r * 64); c = cs.s0; sn = cs.s1; }
+    #pragma unroll
+    for (int h = 0; h < 16; ++h) {
+        const float d = 1.0f / sub_group_broadcast(den, h);
+        float x = bfr(acc[h >> 3][0][h & 7] * d), y = bfr(acc[h >> 3][1][h & 7] * d);
+        if (j == 3) { const float u = x; if (lane >= 8) { x = bfr(x * c + y * sn); y = bfr(y * c - u * sn); } }
+        intel_sub_group_block_write_us2(out + (size_t)r * 8192 + h * 512 + at, (ushort2)(f2bf(x), f2bf(y)));
     }
 }

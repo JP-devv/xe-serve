@@ -10,12 +10,13 @@
 
 struct PreHdr { int pos0, S, pad[14]; };
 struct PreChunk { int e, m, p0, pad; };
-struct PreBatch { int c0, cn, p0, pn; size_t at, list; };
+struct PreBatch { int c0, cn, p0, pn; };
+struct PreAcc { int b0, b1, p0, p1; size_t at, list; };      // batches [b0, b1), pairs [p0, p1)
 
 struct DeepseekV41Tp5::Impl::Pre {
-    static constexpr int PR = 2048, PB = 2048, KV_ALL = NL, MAXC = 2048, MAXP = PR * 7 + 8 * (E + 1), MAXB = 24;
+    static constexpr int PR = 2048, PB = 2048, CB = 64, KV_ALL = NL, MAXC = 2048, MAXP = PR * 7 + 8 * (E + 1), MAXB = 48;
     struct CardMem {
-        void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *asum, *y, *act, *asa, *rs, *lists, *hdr, *cs, *tap;
+        void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *A2, *asum, *y, *act, *act2, *asa, *asa2, *asm2, *rs, *lists, *hdr, *cs, *tap;
         void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates, *wd, *fv;
         void *sumbox, *rowbox, *gatebox;
         std::unique_ptr<Rec> r;
@@ -33,8 +34,10 @@ struct DeepseekV41Tp5::Impl::Pre {
     float* ow;
     uint8_t* lists;                       // PreChunk[MAXC], int2 pair[MAXP], float pw[MAXP], then at / list of the batches
     size_t lists_cap = 0, lists_used = 0;
+    static constexpr int YP = 8192;       // pairs whose outputs fit in m.y: then they are added to the rows' sums
     static constexpr size_t kPair = MAXC * sizeof(PreChunk), kPw = kPair + MAXP * 8, kAt = kPw + MAXP * 4;
     std::vector<PreBatch> batches;
+    std::vector<PreAcc> accs;
     static constexpr size_t kWd = 36u << 20;      // two slots, 21 MB apart; the second holds up to 12.5 MB
     size_t score_bytes = kWd;
     std::atomic<int> plan_ready{0};
@@ -63,15 +66,15 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         auto d = [&](size_t bytes) { return rt->dev(c, bytes); };
         m.h = d(R * HC * H * 2), m.xa = d(R * H * 2), m.x2 = zeros(c, R * 64 * 4), m.mp = d(R * 40 * 32 * 4);
         m.mixa = d(R * 128), m.mixf = d(R * 128), m.one = put_new(c, one.data(), one.size() * 4), m.part = d(R * H * 4);
-        m.A = d((std::max(R, (size_t)P::PB) + 32) * 4 * H), m.asum = d(4 * R * 16), m.act = d((size_t)(P::PB + 32) * 1024), m.asa = d((size_t)P::PB * 16), m.rs = d(R * 512 * 4);
+        m.A = d(std::max((std::max(R, (size_t)P::PB) + 32) * 4 * H, (size_t)(cap + 16) * 1024)), m.asum = d(4 * R * 16), m.act = d((size_t)(P::PB + 32) * 1024), m.asa = d((size_t)P::PB * 16), m.asa2 = d((size_t)P::PB * 16), m.asm2 = d((size_t)P::PB * 16), m.A2 = d((size_t)(P::PB + 32) * 4 * H), m.act2 = d((size_t)(P::PB + 32) * 1024), m.rs = d(R * 512 * 4);
         m.lists = d(p.lists_cap), m.hdr = d(sizeof(PreHdr) * 2 * NL), m.cs = d((2 * R + 1) * 64 * 4), m.tap = d((size_t)128 * 3 * H * 2);
         m.gate = d(R * 4), m.gates = d(R * 16), m.fv = d((size_t)3 * 40 * 32 * 384 * 4);
         // y (experts) and er (Engram rows) are never alive together with the attention buffers
-        m.q = d(R * 8192 * 2), m.y = m.q, m.er = m.q;
+        m.q = d(std::max(R * (8192 + 4096 + 8192) * 2, (size_t)P::YP * H * 2)), m.y = m.q, m.er = m.q;
         if (c == 4) m.wd = d(P::kWd);
         if (c < 4) {
-            m.qa = d(R * QL * 2), m.kv = d(R * HD * 4), m.ckv = d(R * HD * 4), m.cg = d(R * HD * 4), m.qi = d(R * 4096 * 2), m.iw = m.rs;
-            m.o = d(R * 8192 * 2), m.wa = m.qi, m.lat = d(R * HD * 2), m.score = d(p.score_bytes);
+            m.qa = d(R * QL * 2), m.kv = d(R * HD * 4), m.ckv = d(R * HD * 4), m.cg = d(R * HD * 4), m.qi = (char*)m.q + R * 8192 * 2, m.iw = m.rs;
+            m.o = (char*)m.qi + R * 4096 * 2, m.wa = m.qi, m.lat = d(R * HD * 2), m.score = d(p.score_bytes);
             m.wd = m.score;      // decoded dense weights and index scores take turns
             m.keep = d(R * (cap / 8)), m.bk = d(p.score_bytes / 8), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
         }
@@ -132,7 +135,8 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     }
 }
 
-// Sorts the routing of rows [0, n) into decode chunks (one expert, up to 32 rows) and batches of at most PB pairs.
+// Sorts the routing of rows [0, n) into decode chunks (one expert, up to 32 rows) and batches of at most PB pairs and CB chunks:
+// as many as tp5p_gu runs at once, a 65th would take as long as the 64.
 void DeepseekV41Tp5::Impl::pre_plan(int n) {
     using P = Pre;
     auto& p = *pre;
@@ -146,13 +150,13 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
     std::array<int, E + 1> at{};
     int np = 0, nc = 0;
     p.batches.clear();
-    PreBatch b{0, 0, 0, 0, 0, 0};
+    PreBatch b{0, 0, 0, 0};
     // Every expert's rows stay consecutive; `at` is its first pair (groups of 32, so padding only follows the last group).
     for (int e = 0; e <= E; ++e) {
         at[e] = np;
         for (int left = cnt[e]; left > 0; left -= 32) {
             const int m = std::min(left, 32), pad = (m + 7) & ~7;
-            if (np + pad - b.p0 > P::PB) {
+            if (np + pad - b.p0 > P::PB || nc - b.c0 == P::CB) {
                 b.cn = nc - b.c0, b.pn = np - b.p0;
                 p.batches.push_back(b);
                 b.c0 = nc, b.p0 = np;
@@ -164,6 +168,7 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
     }
     b.cn = nc - b.c0, b.pn = np - b.p0;
     p.batches.push_back(b);
+    if (std::getenv("TP5_FILL")) std::fprintf(stderr, "fill %d rows %d chunks %d pairs %zu batches\n", n, nc, np, p.batches.size());
     if (nc > P::MAXC || np > P::MAXP || (int)p.batches.size() > P::MAXB) throw std::runtime_error("tp5: routing lists too long");
     for (int r = 0; r < n; ++r)
         for (int k = 0; k < TOPK; ++k) {
@@ -172,15 +177,21 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
         }
     for (int r = 0; r < n; ++r) pair[at[E] + r] = {r, E}, pw[at[E] + r] = 1.0f;
     size_t o = P::kAt;
-    for (auto& q : p.batches) {
+    p.accs.clear();
+    for (int i = 0, e; i < (int)p.batches.size(); i = e) {
+        auto end = [&](int k) { return p.batches[k].p0 + p.batches[k].pn; };
+        for (e = i + 1; e < (int)p.batches.size() && end(e) - p.batches[i].p0 <= P::YP;) ++e;
+        p.accs.push_back({i, e, p.batches[i].p0, end(e - 1), 0, 0});
+    }
+    for (auto& q : p.accs) {
         q.at = o;
         int* a = (int*)(p.lists + o);
         int* l = a + n + 1;
         q.list = o + (size_t)(n + 1) * 4;
         std::memset(a, 0, (size_t)(n + 1) * 4);
-        for (int i = q.p0; i < q.p0 + q.pn; ++i) if (pair[i].x >= 0) ++a[pair[i].x + 1];
+        for (int i = q.p0; i < q.p1; ++i) if (pair[i].x >= 0) ++a[pair[i].x + 1];
         for (int r = 0; r < n; ++r) a[r + 1] += a[r];
-        for (int i = q.p0; i < q.p0 + q.pn; ++i) if (pair[i].x >= 0) l[a[pair[i].x]++] = i;
+        for (int i = q.p0; i < q.p1; ++i) if (pair[i].x >= 0) l[a[pair[i].x]++] = i;
         for (int r = n; r > 0; --r) a[r] = a[r - 1];
         a[0] = 0;
         o = q.list + (size_t)a[n] * 4;
@@ -207,7 +218,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         r.run("tp5p_rotin", (uint32_t)ksl, (uint32_t)rows, 1, in, stride, mode, x2, nw, (void*)w.suh, kbs, kbs * ksl, off(m.A, (size_t)slot * P::PR * H * 2), off(m.asum, (size_t)slot * P::PR * 16), kNormEps);
     };
     auto gemm = [&](const Lin& w, int tiles, int slot, int kbs, int ksl, int rows, int post, const void* cs, int stride, void* out) {
-        r.run("tp5p_gemm", (uint32_t)(tiles + 1) / 2, (uint32_t)(rows + 255) / 256, 1, unp(slot), (void*)w.svh, off(m.A, (size_t)slot * P::PR * H * 2), kbs * ksl, tiles, rows, post, cs, stride, out);
+        r.run("tp5p_gemm", (uint32_t)(rows + 255) / 256, (uint32_t)(tiles + 1) / 2, 1, unp(slot), (void*)w.svh, off(m.A, (size_t)slot * P::PR * H * 2), kbs * ksl, tiles, rows, post, cs, stride, out);
     };
     // the projection's weights as fp16 pairs, beside its staged input
     auto unpack = [&](const Lin& w, int tiles, int nb, int slot) { r.run("tp5p_unpack", (uint32_t)tiles, (uint32_t)(nb + 3) / 4, 1, (void*)w.w, w.tile_words, w.bits, nb, unp(slot)); };
@@ -334,10 +345,14 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                     r.barrier();
                 }
             }
-            r.run("tp5p_attn", (uint32_t)nf, 1, 1, rows(m.q, ff, 16384), rows(m.lin, ff, 1024), src.kc, src.ks, rows(m.topk, ff, 2048), pos0 + ff, ra ? 10 : 2, y.sink,
-                  rows(cs, ff, 256), m.o);
+            if (ra) {      // (m.A is free here)
+                const int vis = (pos0 + n) / ra;
+                r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, vis, m.A);
+                r.barrier();
+            }
+            r.run("tp5p_att", (uint32_t)nf, 1, 1, rows(m.q, ff, 16384), rows(m.lin, ff, 1024), m.A, rows(m.topk, ff, 2048), pos0 + ff, (int)(ra != 0), y.sink, rows(cs, ff, 256), m.o);
             r.barrier();
-            for (int g = 0; g < 2; ++g) rotin((uint16_t*)m.o + g * 4096, 8192, 2, m.x2, y.qn, y.woa[g], 8, 4, g, nf), unpack(y.woa[g], 8, 32, g);
+            for (int g = 0; g < 2; ++g) rotin((uint16_t*)m.o + g * 4096, 8192, 4, m.x2, y.qn, y.woa[g], 8, 4, g, nf), unpack(y.woa[g], 8, 32, g);
             r.barrier();
             for (int g = 0; g < 2; ++g) gemm(y.woa[g], 8, g, 8, 4, nf, 0, cs, 2048, (uint16_t*)m.wa + g * OL);
             r.barrier();
@@ -375,14 +390,29 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         }
         r.copy(m.lists, p.lists, p.lists_used);
         r.barrier();
-        for (const auto& b : p.batches) {
-            r.run("tp5p_rot", 2, up8(b.pn), 1, xf, x2f, y.nwf, off(m.lists, P::kPair), b.p0, y.tab, m.A, m.asa, kNormEps);
-            r.barrier();
-            r.run("tp5p_gu", 1, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, y.tab, m.A, m.asa, m.act, m.asum);
-            r.barrier();
-            r.run("tp5p_down", 40, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, off(m.lists, P::kPw), y.tab, m.act, m.asum, m.y);
-            r.barrier();
-            r.run("tp5p_acc", 5u * (uint32_t)nf, 1, 1, m.y, off(m.lists, b.at), off(m.lists, b.list), b.p0, (int)(b.p0 == 0), m.part, nf);
+        // Three batches overlap, each a stage behind the other: gate / up of one beside the inputs of the next and the down
+        // projection of the last. The cores that are done with one kernel start on the other.
+        const int nb_ = (int)p.batches.size();
+        void *A_[2] = {m.A, m.A2}, *asa_[2] = {m.asa, m.asa2}, *act_[2] = {m.act, m.act2}, *asm_[2] = {m.asum, m.asm2};
+        auto rot = [&](int i) {
+            if (i < nb_) r.run("tp5p_rot", 2, up8(p.batches[i].pn), 1, xf, x2f, y.nwf, off(m.lists, P::kPair), p.batches[i].p0, y.tab, A_[i & 1], asa_[i & 1], kNormEps);
+        };
+        auto gu = [&](int i) {
+            if (i < nb_) r.run("tp5p_gu", 1, (uint32_t)p.batches[i].cn, 1, m.lists, p.batches[i].c0, p.batches[i].p0, y.tab, A_[i & 1], asa_[i & 1], act_[i & 1], asm_[i & 1]);
+        };
+        rot(0);
+        r.barrier();
+        gu(0), rot(1);
+        r.barrier();
+        for (const auto& a : p.accs) {
+            for (int i = a.b0; i < a.b1; ++i) {
+                const auto& b = p.batches[i];
+                gu(i + 1);
+                r.run("tp5p_down", 40, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, off(m.lists, P::kPw), y.tab, act_[i & 1], asm_[i & 1], off(m.y, (size_t)(b.p0 - a.p0) * H * 2));
+                rot(i + 2);
+                r.barrier();
+            }
+            r.run("tp5p_acc", 5u * (uint32_t)nf, 1, 1, m.y, off(m.lists, a.at), off(m.lists, a.list), a.p0, (int)(a.p0 == 0), m.part, nf);
             r.barrier();
         }
         sum5(ff, nf, 0, m.mixf);
