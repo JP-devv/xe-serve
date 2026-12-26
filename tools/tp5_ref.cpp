@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     po.model.engram_dirs = {argv[2]};
     po.model.capture_taps = true;
     po.model.load_dspark = false;
-    po.host_budget_bytes = 24ull << 30;
+    po.host_budget_bytes = (uint64_t)(getenv("TP5_HOST_GB") ? atoi(getenv("TP5_HOST_GB")) : 12) << 30;      // pinned: more has starved a 61 GB host
     DeepseekV41Pipeline m(argv[1], po);
     const int V = m.config().vocab, D = 4 * m.config().H;
     std::ofstream out(argv[4], std::ios::binary);
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
             p = plain;
             continue;
         }
-        const int s = p == 0 ? n : std::min(16, n - p);
+        const int s = getenv("TP5_REF_ROWS") ? std::min(atoi(getenv("TP5_REF_ROWS")), n - p) : p == 0 ? n : std::min(16, n - p);
         const bool all = p + s > n - rows;
         std::vector<int32_t> part(tok.begin() + p, tok.begin() + p + s);
         m.forward(part, p, &logits, all);

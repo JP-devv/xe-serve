@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -125,8 +126,10 @@ public:
         zck(zeMemAllocDevice(ctx, &d, bytes, align, cards[c].dev, &p), "zeMemAllocDevice");
         zck(zeContextMakeMemoryResident(ctx, cards[c].dev, p, bytes), "resident");
         cards[c].allocated += bytes;
+        if (std::getenv("TP5_ALLOC")) std::fprintf(stderr, "alloc %d %p %zu\n", c, p, bytes);      // to place a fault address
         return p;
     }
+    void free(int c, void* p, size_t bytes) { zck(zeMemFree(ctx, p), "zeMemFree"); cards[c].allocated -= bytes; }
     // Written by the other cards (uncached stores): resident on all of them, exported as the peer path expects.
     void* mailbox(int c, size_t bytes) {
         void* p = dev(c, bytes, 65536);
@@ -194,7 +197,7 @@ public:
         zck(zeFenceReset(fence_), "fence reset");
     }
     struct Span { std::string name; double t0, t1; };
-    std::vector<Span> spans() {                   // microseconds from the first launch
+    std::vector<Span> spans(bool forget = false) {      // microseconds from the first launch
         std::vector<Span> out;
         uint64_t base = 0;
         for (size_t i = 0; i < ev_.size(); ++i) {
@@ -204,7 +207,9 @@ public:
             out.push_back({names_[i], (double)((t.global.kernelStart - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3,
                            (double)((t.global.kernelEnd - base) & rt_->ts_mask) * rt_->ns_per_tick * 1e-3});
             zck(zeEventHostReset(ev_[i]), "event reset");
+            if (forget) zeEventDestroy(ev_[i]);
         }
+        if (forget) ev_.clear(), names_.clear();      // (the pools stay: tests only)
         return out;
     }
     int launches = 0;

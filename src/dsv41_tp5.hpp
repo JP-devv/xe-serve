@@ -17,6 +17,7 @@ struct Tp5Options {
     int max_seq_len = 32768;
     int layers = 40;            // tests: run only the first layers
     bool timed = false;         // record launch timestamps (tests)
+    bool timed_prefill = false;
     bool dspark = true;
 };
 
@@ -57,6 +58,7 @@ public:
     // tests: the residual [4 * 5120] of a row after the last recorded layer, from one card
     void residual(int card, int row, std::vector<uint16_t>& out) const;
     void print_times() const;
+    void print_prefill_times() const;
 
 private:
     struct Impl;

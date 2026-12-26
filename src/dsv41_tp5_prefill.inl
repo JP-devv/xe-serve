@@ -16,7 +16,7 @@ struct DeepseekV41Tp5::Impl::Pre {
     static constexpr int PR = 2048, PB = 2048, KV_ALL = NL, MAXC = 2048, MAXP = PR * 7 + 8 * (E + 1), MAXB = 24;
     struct CardMem {
         void *h, *xa, *x2, *mp, *mixa, *mixf, *one, *part, *A, *asum, *y, *act, *asa, *rs, *lists, *hdr, *cs, *tap;
-        void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates;
+        void *qa, *kv, *ckv, *cg, *q, *qi, *iw, *o, *wa, *lat, *score, *keep, *bk, *topk, *lin, *er, *gate, *gates, *wd, *fv;
         void *sumbox, *rowbox, *gatebox;
         std::unique_ptr<Rec> r;
     };
@@ -35,7 +35,8 @@ struct DeepseekV41Tp5::Impl::Pre {
     size_t lists_cap = 0, lists_used = 0;
     static constexpr size_t kPair = MAXC * sizeof(PreChunk), kPw = kPair + MAXP * 8, kAt = kPw + MAXP * 4;
     std::vector<PreBatch> batches;
-    size_t score_bytes = 32u << 20;
+    static constexpr size_t kWd = 36u << 20;      // two slots, 21 MB apart; the second holds up to 12.5 MB
+    size_t score_bytes = kWd;
     std::atomic<int> plan_ready{0};
     std::atomic<bool> failed{false};
     double t_route = 0, t_wait = 0;
@@ -62,20 +63,22 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
         auto d = [&](size_t bytes) { return rt->dev(c, bytes); };
         m.h = d(R * HC * H * 2), m.xa = d(R * H * 2), m.x2 = zeros(c, R * 64 * 4), m.mp = d(R * 40 * 32 * 4);
         m.mixa = d(R * 128), m.mixf = d(R * 128), m.one = put_new(c, one.data(), one.size() * 4), m.part = d(R * H * 4);
-        m.A = d((size_t)P::PB * 4 * H), m.asum = d(4 * R * 16), m.act = d((size_t)P::PB * 1024), m.asa = d((size_t)P::PB * 16), m.rs = d(R * 512 * 4);
+        m.A = d((std::max(R, (size_t)P::PB) + 32) * 4 * H), m.asum = d(4 * R * 16), m.act = d((size_t)(P::PB + 32) * 1024), m.asa = d((size_t)P::PB * 16), m.rs = d(R * 512 * 4);
         m.lists = d(p.lists_cap), m.hdr = d(sizeof(PreHdr) * 2 * NL), m.cs = d((2 * R + 1) * 64 * 4), m.tap = d((size_t)128 * 3 * H * 2);
-        m.gate = d(R * 4), m.gates = d(R * 16);
+        m.gate = d(R * 4), m.gates = d(R * 16), m.fv = d((size_t)3 * 40 * 32 * 384 * 4);
         // y (experts) and er (Engram rows) are never alive together with the attention buffers
         m.q = d(R * 8192 * 2), m.y = m.q, m.er = m.q;
+        if (c == 4) m.wd = d(P::kWd);
         if (c < 4) {
             m.qa = d(R * QL * 2), m.kv = d(R * HD * 4), m.ckv = d(R * HD * 4), m.cg = d(R * HD * 4), m.qi = d(R * 4096 * 2), m.iw = m.rs;
             m.o = d(R * 8192 * 2), m.wa = m.qi, m.lat = d(R * HD * 2), m.score = d(p.score_bytes);
+            m.wd = m.score;      // decoded dense weights and index scores take turns
             m.keep = d(R * (cap / 8)), m.bk = d(p.score_bytes / 8), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
         }
         const size_t sb = (size_t)NC * 410 * 40 * 256, rb = R * 40 * 256, gb = (size_t)4 * R * 256;
         m.sumbox = rt->mailbox(c, sb), m.rowbox = rt->mailbox(c, rb), m.gatebox = rt->mailbox(c, gb);
         rt->fill(c, m.sumbox, 0xFFFFFFFFu, sb), rt->fill(c, m.rowbox, 0xFFFFFFFFu, rb), rt->fill(c, m.gatebox, 0xFFFFFFFFu, gb);
-        m.r = std::make_unique<Rec>(*rt, c, false, true);
+        m.r = std::make_unique<Rec>(*rt, c, opt.timed_prefill, true);
         if (dspark) {
             ingest[c] = std::make_unique<Rec>(*rt, c);
             Rec& r = *ingest[c];
@@ -196,16 +199,18 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     auto off = [](void* b, size_t bytes) { return (void*)((char*)b + bytes); };
     auto up8 = [](int x) { return (uint32_t)(x + 7) / 8; };
     void *cm = m.cs, *cc = off(m.cs, ((size_t)P::PR + 1) * 256), *cl = off(m.cs, (size_t)P::PR * 256), *err = B[c].err;
+    auto fv = [&](int slot) { return off(m.fv, (size_t)slot * 40 * 32 * 384 * 4); };
+    auto unp = [&](int slot) { return off(m.wd, (size_t)slot * (21u << 20)); };
     // staged input of a dense projection and its tiles
     auto rotin = [&](const void* in, int stride, int mode, const void* x2, const void* nw, const Lin& w, int kbs, int ksl, int slot, int rows) {
         r.group("tp5p_rotin", (uint32_t)kbs * 16);
         r.run("tp5p_rotin", (uint32_t)ksl, (uint32_t)rows, 1, in, stride, mode, x2, nw, (void*)w.suh, kbs, kbs * ksl, off(m.A, (size_t)slot * P::PR * H * 2), off(m.asum, (size_t)slot * P::PR * 16), kNormEps);
     };
     auto gemm = [&](const Lin& w, int tiles, int slot, int kbs, int ksl, int rows, int post, const void* cs, int stride, void* out) {
-        r.group("tp5p_gemm", (uint32_t)ksl * 128);
-        r.run("tp5p_gemm", (uint32_t)tiles, (uint32_t)(rows + 31) / 32, 1, (void*)w.w, w.tile_words, w.bits, (void*)w.svh, off(m.A, (size_t)slot * P::PR * H * 2),
-              off(m.asum, (size_t)slot * P::PR * 16), kbs, kbs * ksl, rows, post, cs, stride, out);
+        r.run("tp5p_gemm", (uint32_t)(tiles + 1) / 2, (uint32_t)(rows + 255) / 256, 1, unp(slot), (void*)w.svh, off(m.A, (size_t)slot * P::PR * H * 2), kbs * ksl, tiles, rows, post, cs, stride, out);
     };
+    // the projection's weights as fp16 pairs, beside its staged input
+    auto unpack = [&](const Lin& w, int tiles, int nb, int slot) { r.run("tp5p_unpack", (uint32_t)tiles, (uint32_t)(nb + 3) / 4, 1, (void*)w.w, w.tile_words, w.bits, nb, unp(slot)); };
     // the five-card sum of m.part (rows [0, k)) into rows [f, f + k) of the residual
     auto sum5 = [&](int f, int k, int mute4, void* mix) {
         void *h = off(m.h, (size_t)f * HC * H * 2), *xa = off(m.xa, (size_t)f * H * 2), *x2 = off(m.x2, (size_t)f * 256);
@@ -219,6 +224,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
 
     r.copy(m.hdr, s.hdr, sizeof(PreHdr) * 2 * NL);
     r.copy(m.cs, s.cs, (2 * (size_t)P::PR + 1) * 256);
+    r.run("tp5p_fnv", 40, 1, 1, L[0][c].fna, fv(0));
     r.run("tp5_begin", 5u * (uint32_t)n, 1, 1, hst, B[c].st, s.emb, m.h, m.xa, m.x2, n);
     r.barrier();
     void* pm = m.one;
@@ -240,8 +246,14 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             r.group("tp5p_rotin", 192);
             r.run("tp5p_rotin", 4, (uint32_t)n, 1, m.er, 6144, 2, m.x2, y.nwa, (void*)y.eg.suh, 12, 48, m.A, m.asum, kNormEps);
             r.barrier();
-            gemm(y.eg, 40, 0, 12, 4, n, 3, cs, H, m.part);
-            r.barrier();
+            for (int h = 0; h < 2; ++h) {         // 63 MB of fp16: in two halves
+                Lin w = y.eg;
+                w.w += (uint64_t)h * 20 * w.tile_words * 4, w.svh += (uint64_t)h * 20 * 256;
+                unpack(w, 20, 48, 0);
+                r.barrier();
+                gemm(w, 20, 0, 12, 4, n, 3, cs, H, (float*)m.part + h * 2560);
+                r.barrier();
+            }
             if (c < 4) {
                 r.run("tp5_eg_gate", (uint32_t)n, 1, 1, m.h, m.part, 1, 0, y.wqk, m.gate, c, kNormEps);
                 r.barrier();
@@ -258,13 +270,16 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             const int t0 = std::max(end - 128, pos0), k = pos0 + n - t0;
             if (k > 0) r.run("tp5_tap", 5u * (uint32_t)k, 1, 1, rows(m.h, t0 - pos0, HC * H * 2), rows(m.tap, t0 - (end - 128), 3 * H * 2), l - (NL - NM), k);
         }
-        if (nf) r.run("tp5_mix1", 40, up8(nf), 1, hf, y.fna, m.mp, nf);
+        if (nf) r.run("tp5p_mix1", 5, up8(nf), 1, hf, fv(l & 1), m.mp, nf);
+        r.run("tp5p_fnv", 40, 1, 1, y.fnf, fv(2));
+        if (l + 1 < opt.layers) r.run("tp5p_fnv", 40, 1, 1, L[l + 1][c].fna, fv((l + 1) & 1));
         if (c < 4) {
             if (nk) {
                 r.run("tp5p_window", 8, 1, 1, y.win, m.lin, pos0, n, 0);
                 rotin(rows(m.xa, fk, H * 2), H, 1, rows(m.x2, fk, 256), y.nwa, y.wkv, 10, 4, 0, nk);
+                unpack(y.wkv, 4, 40, 0);
             }
-            if (nf) rotin(xf, H, 1, x2f, y.nwa, y.wqa, 10, 4, 1, nf);
+            if (nf) rotin(xf, H, 1, x2f, y.nwa, y.wqa, 10, 4, 1, nf), unpack(y.wqa, 10, 40, 1);
             r.barrier();
             if (nk) gemm(y.wkv, 4, 0, 10, 4, nk, 3, cs, HD, m.kv);
             if (nf) gemm(y.wqa, 10, 1, 10, 4, nf, 0, cs, QL, rows(m.qa, ff, QL * 2));
@@ -272,9 +287,9 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             r.barrier();
             if (nk) r.run("tp5_kvwin", (uint32_t)nk, 1, 1, m.kv, 1, 0, y.kn, hk, rows(cs, fk, 256), m.lin, pos0 - 128, 0x7FFFFFFF, kNormEps);
             if (ns) {
-                if (y.ckv) rotin(m.xa, H, 1, m.x2, y.nwa, y.ckv, 10, 4, 0, n);
+                if (y.ckv) rotin(m.xa, H, 1, m.x2, y.nwa, y.ckv, 10, 4, 0, n), unpack(y.ckv, 4, 40, 0);
                 else r.run("tp5_route_score", HD / 16, up8(n), 1, m.xa, m.x2, y.nwa, y.cwb, m.ckv, n, 2, kNormEps);
-                if (y.cgate) rotin(m.xa, H, 1, m.x2, y.nwa, y.cgate, 10, 4, 1, n);
+                if (y.cgate) rotin(m.xa, H, 1, m.x2, y.nwa, y.cgate, 10, 4, 1, n), unpack(y.cgate, 4, 40, 1);
                 else if (y.cgb) r.run("tp5_route_score", HD / 16, up8(n), 1, m.xa, m.x2, y.nwa, y.cgb, m.cg, n, 2, kNormEps);
                 r.barrier();
                 if (y.ckv) gemm(y.ckv, 4, 0, 10, 4, n, 3, cs, HD, m.ckv);
@@ -290,8 +305,8 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         if (!nf) { r.barrier(); continue; }
         if (c < 4) {
             void* qaf = rows(m.qa, ff, QL * 2);
-            rotin(qaf, QL, 3, m.x2, y.qn, y.wqb, 10, 1, 0, nf);
-            if (y.iwp) rotin(qaf, QL, 3, m.x2, y.qn, y.iwqb, 10, 1, 1, nf);
+            rotin(qaf, QL, 3, m.x2, y.qn, y.wqb, 10, 1, 0, nf), unpack(y.wqb, 64, 10, 0);
+            if (y.iwp) rotin(qaf, QL, 3, m.x2, y.qn, y.iwqb, 10, 1, 1, nf), unpack(y.iwqb, 32, 10, 1);
             r.barrier();
             gemm(y.wqb, 64, 0, 5, 2, nf, 1, rows(cs, ff, 256), 8192, rows(m.q, ff, 16384));
             if (y.iwp) gemm(y.iwqb, 32, 1, 5, 2, nf, 2, rows(cs, ff, 256), 4096, rows(m.qi, ff, 8192));
@@ -322,11 +337,11 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             r.run("tp5p_attn", (uint32_t)nf, 1, 1, rows(m.q, ff, 16384), rows(m.lin, ff, 1024), src.kc, src.ks, rows(m.topk, ff, 2048), pos0 + ff, ra ? 10 : 2, y.sink,
                   rows(cs, ff, 256), m.o);
             r.barrier();
-            for (int g = 0; g < 2; ++g) rotin((uint16_t*)m.o + g * 4096, 8192, 2, m.x2, y.qn, y.woa[g], 8, 4, g, nf);
+            for (int g = 0; g < 2; ++g) rotin((uint16_t*)m.o + g * 4096, 8192, 2, m.x2, y.qn, y.woa[g], 8, 4, g, nf), unpack(y.woa[g], 8, 32, g);
             r.barrier();
             for (int g = 0; g < 2; ++g) gemm(y.woa[g], 8, g, 8, 4, nf, 0, cs, 2048, (uint16_t*)m.wa + g * OL);
             r.barrier();
-            rotin(m.wa, 2048, 2, m.x2, y.qn, y.wob, 4, 4, 0, nf);
+            rotin(m.wa, 2048, 2, m.x2, y.qn, y.wob, 4, 4, 0, nf), unpack(y.wob, 40, 16, 0);
             r.barrier();
             gemm(y.wob, 40, 0, 4, 4, nf, 3, cs, H, m.part);
             r.barrier();
@@ -334,9 +349,9 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         sum5(ff, nf, 1, m.mixa);
 
         // experts
-        r.run("tp5_mix1", 40, up8(nf), 1, hf, y.fnf, m.mp, nf);
+        r.run("tp5p_mix1", 5, up8(nf), 1, hf, fv(2), m.mp, nf);
         if (c == 0) {
-            r.run("tp5_route_score", E / 16, up8(nf), 1, xf, x2f, y.nwf, y.gate, m.rs, nf, 0, kNormEps);
+            r.run("tp5p_route", E / 64, up8(nf), 1, xf, x2f, y.nwf, y.gate, m.rs, nf, kNormEps);
             r.barrier();
             r.run("tp5p_pick", up8(nf), 1, 1, m.rs, y.bias, nf, E, TOPK, 1.5f, p.oi, p.ow);
         }
@@ -361,9 +376,9 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         r.copy(m.lists, p.lists, p.lists_used);
         r.barrier();
         for (const auto& b : p.batches) {
-            r.run("tp5p_rot", 4, (uint32_t)b.pn, 1, xf, x2f, y.nwf, off(m.lists, P::kPair), b.p0, y.tab, m.A, m.asa, kNormEps);
+            r.run("tp5p_rot", 2, up8(b.pn), 1, xf, x2f, y.nwf, off(m.lists, P::kPair), b.p0, y.tab, m.A, m.asa, kNormEps);
             r.barrier();
-            r.run("tp5p_gu", 4, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, y.tab, m.A, m.asa, m.act, m.asum);
+            r.run("tp5p_gu", 1, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, y.tab, m.A, m.asa, m.act, m.asum);
             r.barrier();
             r.run("tp5p_down", 40, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, off(m.lists, P::kPw), y.tab, m.act, m.asum, m.y);
             r.barrier();

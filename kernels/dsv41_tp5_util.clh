@@ -78,8 +78,52 @@ inline void fwht8s(float* v) {   // H8 over the 8 elements, scaled by 128^-1/2
 // One expert on this card. w13: [nt tiles][gate, up][40 * 2 * b13 rows][128] u32. w2: [40 out tiles][nt * 2 * b2 rows][128].
 // vec (fp16): suh1[5120] suh3[5120] svh2[5120] svh1[nt*128] svh3[nt*128] suh2[nt*128].
 typedef struct { ulong w13, w2, vec; ushort b13, b2, nt, t0; } Exp;
+// Exp.vec: the sign / scale vectors in groups of 128, a byte per value (sign, 7 bits of magnitude), then (lowest magnitude,
+// step) of every group: suh of w1 (40 groups), of w3 (40), svh of w2 (40), then per tile svh of w1, of w3, suh of w2 (nt each).
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#define VEC_SUH1 0
+#define VEC_SUH3 40
+#define VEC_SVH2 80
+#define VEC_TILES 120
+inline float vec_dec(const uchar c, const float lo, const float st) {
+    return as_float(as_uint(fma((float)(c & 127), st, lo)) | ((uint)(c & 128) << 24));
+}
+inline float8 vec8(const ulong vec, const int nt, const int g) {
+    global const float* h = (global const float*)(vec + (ulong)((VEC_TILES + 3 * nt) * 128)) + g * 2;
+    const float lo = h[0], st = h[1];
+    const uchar8 c = intel_sub_group_block_read_uc8((global const uchar*)vec + g * 128);
+    float8 o;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = vec_dec(c[j], lo, st);
+    return o;
+}
+inline float vec1(const ulong vec, const int nt, const int g, const int strip) {
+    global const float* h = (global const float*)(vec + (ulong)((VEC_TILES + 3 * nt) * 128)) + g * 2;
+    return vec_dec(intel_sub_group_block_read_uc((global const uchar*)vec + g * 128 + strip * 16), h[0], h[1]);
+}
 #define DP intel_sub_group_f16_f16_matrix_mad_k16
 #define DPB intel_sub_group_bf16_bf16_matrix_mad_k16
+
+// ------------------------------------------------------------------------------------------------------------
+// A uniform 3-bit code (id U3: 6 | 64) for the draft layers' experts, stored like a 3-bpw trellis tile: 12 rows of 128 u32
+// per 128 inputs, 3 words per 32 inputs (ten codes a word, codes 30 and 31 in the spare bits). Decoded to raw values like
+// the trellis states, 1422 + 32 code, so the callers' affine stays; the tile's step is folded into its output scales.
+// ------------------------------------------------------------------------------------------------------------
+#define U3 70
+#define U3_PAIR(W, S) (int)(0x658E658Eu + ((((W) >> (S)) & 7u) << 5) + ((((W) >> ((S) + 3)) & 7u) << 21))
+#define EXL3_BLK_STEP_u3(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint4 _w = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12 + _p * 3)); \
+        const int8 _b0 = (int8)(U3_PAIR(_w.s0, 0), U3_PAIR(_w.s0, 6), U3_PAIR(_w.s0, 12), U3_PAIR(_w.s0, 18), U3_PAIR(_w.s0, 24), \
+                                U3_PAIR(_w.s1, 0), U3_PAIR(_w.s1, 6), U3_PAIR(_w.s1, 12)); \
+        const uint _wl = (_w.s0 >> 30) | ((_w.s2 >> 28) & 4u), _wh = (_w.s1 >> 30) | ((_w.s2 >> 29) & 4u); \
+        const int8 _b1 = (int8)(U3_PAIR(_w.s1, 18), U3_PAIR(_w.s1, 24), U3_PAIR(_w.s2, 0), U3_PAIR(_w.s2, 6), U3_PAIR(_w.s2, 12), \
+                                U3_PAIR(_w.s2, 18), U3_PAIR(_w.s2, 24), (int)(0x658E658Eu + (_wl << 5) + (_wh << 21))); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
 
 // 1 / rms of row r of a pre-norm stream from its per-chunk sums of squares x2[row][64] (chunks past NCH are zero).
 inline float row_rinv(global const float* x2, const int r, const float eps) {

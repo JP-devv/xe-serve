@@ -2,9 +2,11 @@
 // Checks and timings of the TP5 engine against the layer-split engine's reference dumps (tools/tp5_ref.cpp).
 // tp5_test <model dir> <engram dir> <kernel dir> <tokens.i32> <ref.bin> [layers] [rows per step]
 #include "dsv41_tp5.hpp"
+#include "dsv41_tp5_host.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,7 +41,36 @@ int main(int argc, char** argv) {
     o.layers = argc > 6 ? atoi(argv[6]) : 40;
     const int per = argc > 7 ? atoi(argv[7]) : 8;
     o.timed = getenv("TP5_TIMED") != nullptr;
+    o.timed_prefill = getenv("TP5_PTIME") != nullptr;
+    o.dspark = getenv("TP5_NODSPARK") == nullptr;
     DeepseekV41Tp5 m(argv[1], o);
+    if (const char* lg = getenv("TP5_LONG")) {      // no reference: rate of a long prompt and the nll of its last 256 tokens, prompt path against 8-row steps
+        const int N = std::min(atoi(lg), (int)tok.size()), k = 256, p0 = N - k;
+        const char* pc = getenv("TP5_PREFILL");
+        for (int rep = 0; rep < (getenv("TP5_REPS") ? atoi(getenv("TP5_REPS")) : 2); ++rep) {
+            const auto a = std::chrono::steady_clock::now();
+            m.prefill(tok.data(), p0, 0, pc ? atoi(pc) : 2048);
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+            printf("prefill: %d tokens in %.1f ms, %.0f tok/s\n", p0, t * 1e3, p0 / t);
+            if (o.timed_prefill) m.print_prefill_times();
+            fflush(stdout);
+        }
+        double nl = 0;
+        std::vector<float> lg_(DeepseekV41Tp5::kVocab);
+        for (int p = p0; p < N - 1; p += per) {
+            const int s = std::min(per, N - 1 - p);
+            m.step(tok.data() + p, s, p);
+            for (int r = 0; r < s; ++r) {
+                m.logits_row(r, lg_.data());
+                double mx = -1e30, z = 0;
+                for (float v : lg_) mx = std::max(mx, (double)v);
+                for (float v : lg_) z += std::exp(v - mx);
+                nl += std::log(z) + mx - lg_[tok[p + r + 1]];
+            }
+        }
+        printf("nll of the last %d tokens: %.4f\n", k - 1, nl / (k - 1));
+        return 0;
+    }
     for (int s = 0; s < steps; ++s) if (n + s >= (int)tok.size()) tok.push_back(ref[rows - 1 + s].next < 0 ? 0 : ref[rows - 1 + s].id[0]);
     const auto t0 = std::chrono::steady_clock::now();
     double nll = 0, nllr = 0, dl = 0, dmax = 0;
@@ -71,7 +102,19 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 20480; ++i) { const double d = bf(h[i]) - r[i]; e += d * d, q += (double)r[i] * r[i]; }
         printf("residual after layer %d: relative error %.5f (rms %.4f)\n", o.layers - 1, std::sqrt(e / q), std::sqrt(q / 20480));
     };
-    for (int p = 0; p < n;) {
+    int p0 = 0;
+    if (const char* pc = getenv("TP5_PREFILL")) {      // the bulk through the prompt path, the reference rows in steps
+        p0 = n - rows;
+        for (int rep = 0; rep < (getenv("TP5_REPS") ? atoi(getenv("TP5_REPS")) : 1); ++rep) {
+            if (rep && getenv("TP5_GAP")) std::this_thread::sleep_for(std::chrono::milliseconds(atoi(getenv("TP5_GAP"))));
+            const auto a = std::chrono::steady_clock::now();
+            m.prefill(tok.data(), p0, 0, atoi(pc));
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+            printf("prefill: %d tokens in %.1f ms, %.0f tok/s\n", p0, t * 1e3, p0 / t);
+            if (o.timed_prefill) m.print_prefill_times();
+        }
+    }
+    for (int p = p0; p < n;) {
         const int s = std::min(per, n - p);
         m.step(tok.data() + p, s, p);
         for (int r = 0; r < s; ++r) check(r, p + r);
@@ -88,6 +131,38 @@ int main(int argc, char** argv) {
         if (k == 0) residual(taps + (size_t)40 * 20480, 0);
     }
     if (seen) printf("decode: %d steps, argmax equal %d, top-8 logprob diff mean %.4f max %.3f\n", seen, agree, dl / seen / 8, dmax);
+    if (m.has_dspark()) {      // greedy generation with DSpark blocks of five, from the end of the prompt
+        m.prefill(tok.data(), n, 0);
+        int cur = m.argmax(m.last_rows() - 1), pos = n, rounds = 0, made = 0, same = 0;
+        const auto a = std::chrono::steady_clock::now();
+        double td = 0;
+        std::vector<int> out{cur};
+        while ((int)out.size() < 300) {
+            int32_t v[6] = {cur};
+            const auto b = std::chrono::steady_clock::now();
+            m.draft_begin(cur, pos);
+            for (int i = 0; i < 5; ++i) {
+                m.draft_row(i, v[i], nullptr);
+                float best = -1e30f;
+                for (int c = 0; c < DeepseekV41Tp5::kCards; ++c) {
+                    int at;
+                    const float x = tp5_host::max_at(m.draft_logits(c), DeepseekV41Tp5::kVocabSlice, at);
+                    if (x > best) best = x, v[i + 1] = c * DeepseekV41Tp5::kVocabSlice + at;
+                }
+            }
+            td += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b).count();
+            m.step(v, 6, pos);
+            int k = 0;
+            while (k < 5 && m.argmax(k) == v[k + 1]) out.push_back(v[++k]);
+            cur = m.argmax(k);
+            out.push_back(cur);
+            pos += k + 1, made += k + 1, ++rounds;
+        }
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+        for (int k = 0; k < steps && k < (int)out.size(); ++k) same += out[k] == ref[rows - 1 + k].id[0];
+        printf("DSpark: %d tokens in %d rounds (%.2f a round), %.1f tok/s, %.2f ms a round, %.2f of it drafting; %d of the first %d equal the reference\n", made, rounds,
+               (double)made / rounds, made / t, t * 1e3 / rounds, td / rounds, same, steps);
+    }
     for (int s : {1, 2, 4, 6, 8}) {
         std::vector<double> ms;
         for (int k = 0; k < 12; ++k) {

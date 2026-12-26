@@ -164,6 +164,8 @@ add_executable(xe-serve
     $<TARGET_OBJECTS:xe_serve_http_o2>
     src/qwen4_model.cpp
     src/deepseek_v41_model.cpp
+    src/dsv41_tp5.cpp
+    src/dsv41_tp5_host.cpp
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
     src/nemochonk_model.cpp

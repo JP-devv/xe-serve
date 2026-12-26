@@ -197,8 +197,18 @@ struct DeepseekV41Tp5::Impl {
     }
 
     // ---- experts -----------------------------------------------------------------------------------------------------
+    // 128 fp16 values as sign and 7 bits of magnitude between the group's extremes: about 0.1 % off, on weights that are
+    // some 25 % off themselves, for half the memory (250 MB a card).
+    static void pack_signs(const uint16_t* s, uint8_t* o, float* h) {
+        float a[128], lo = 1e30f, hi = 0.0f;
+        for (int i = 0; i < 128; ++i) a[i] = std::ldexp((float)((s[i] & 0x3FF) | (s[i] & 0x7C00 ? 0x400 : 0)), std::max((s[i] >> 10) & 31, 1) - 25), lo = std::min(lo, a[i]), hi = std::max(hi, a[i]);
+        const float st = (hi - lo) / 127.0f;
+        for (int i = 0; i < 128; ++i) o[i] = (uint8_t)((st > 0 ? std::lround((a[i] - lo) / st) : 0) | (s[i] >> 15 << 7));
+        h[0] = lo, h[1] = st;
+    }
     void load_experts(int l, const std::string& pref, int n_exp, const std::string& shared, void** tabs, uint8_t* const* stage) {
         struct Meta { int b13, b2; std::array<int, 6> cut; };
+        const bool u3 = l >= NL;
         std::vector<Meta> m(n_exp + 1);
         std::vector<std::array<Exp, NC>> tab(n_exp + 1);
         std::array<size_t, NC> need{};
@@ -213,13 +223,23 @@ struct DeepseekV41Tp5::Impl {
                 const int nt = m[e].cut[c + 1] - m[e].cut[c];
                 Exp& x = tab[e][c];
                 x.b13 = (uint16_t)m[e].b13, x.b2 = (uint16_t)m[e].b2, x.nt = (uint16_t)nt, x.t0 = (uint16_t)m[e].cut[c];
-                x.w13 = need[c], need[c] += (size_t)nt * 2 * exl3_supertile_words(H, 128, m[e].b13) * 4;
-                x.w2 = need[c], need[c] += (size_t)40 * exl3_supertile_words(nt * 128, 128, m[e].b2) * 4;
-                x.vec = need[c], need[c] += ((size_t)(3 * H + 3 * nt * 128) * 2 + 63) & ~size_t(63);
+                const int s13 = u3 ? 6 : m[e].b13, s2 = u3 ? 6 : m[e].b2;
+                x.w13 = need[c], need[c] += (size_t)nt * 2 * exl3_supertile_words(H, 128, s13) * 4;
+                x.w2 = need[c], need[c] += (size_t)40 * exl3_supertile_words(nt * 128, 128, s2) * 4;
+                x.vec = need[c], need[c] += ((size_t)(120 + 3 * nt) * (128 + 8) + 63) & ~size_t(63);
+                if (u3 && (m[e].b13 != 8 || m[e].b2 != 8)) throw std::runtime_error("tp5: draft experts are expected at 4 bits");
             }
         }
         std::array<uint64_t, NC> base{};
         for (int c = 0; c < NC; ++c) base[c] = (uint64_t)rt->dev(c, need[c]);
+        // The draft layers' experts only decide how many drafts are accepted: 3 bits instead of 4 (tp5_requant).
+        constexpr size_t kTmp = 8u << 20;
+        std::array<void*, NC> tmp{};
+        std::array<std::unique_ptr<Rec>, NC> live;
+        std::array<std::mutex, NC> lmu;
+        if (u3)
+            for (int c = 0; c < NC; ++c) tmp[c] = rt->dev(c, kTmp), live[c] = std::make_unique<Rec>(*rt, c, false, true);
+        const auto sz = tab;      // offsets in the pools
         parallel(n_exp + 1, kLoadThreads, [&](int w, int e) {
             const std::string p = name(e);
             const uint16_t* t1 = (const uint16_t*)st.get(p + ".w1.trellis").data;
@@ -239,12 +259,28 @@ struct DeepseekV41Tp5::Impl {
                 }
                 for (int t = 0; t < 40; ++t) exl3_pack_supertile_slice_into(t2, I, H, x.b2, t0 * 128, nt * 128, t * 128, 128, o), o += w2;
                 uint8_t* q = (uint8_t*)o;
-                for (int k = 0; k < 3; ++k) std::memcpy(q, v[k], H * 2), q += H * 2;
-                for (int k = 3; k < 6; ++k) std::memcpy(q, v[k] + t0 * 256, (size_t)nt * 256), q += nt * 256;
-                put(c, (void*)(base[c] + x.w13), stage[w], (size_t)(q - stage[w]));
-                x.w13 += base[c], x.w2 += base[c], x.vec += base[c];
+                float* hd = (float*)(q + (size_t)(120 + 3 * nt) * 128);
+                for (int k = 0; k < 6; ++k)
+                    for (int g = 0; g < (k < 3 ? 40 : nt); ++g, q += 128, hd += 2) pack_signs((const uint16_t*)v[k] + (k < 3 ? g : t0 + g) * 128, q, hd);
+                q = (uint8_t*)hd;
+                const size_t wb = (size_t)((uint8_t*)o - stage[w]), all_ = (size_t)(q - stage[w]);
+                const uint64_t w13 = base[c] + sz[e][c].w13, w2_ = base[c] + sz[e][c].w2, vec = base[c] + sz[e][c].vec;
+                if (!u3) {
+                    put(c, (void*)w13, stage[w], all_);
+                } else {
+                    const size_t vh = (size_t)(120 + 3 * nt) * 128;      // the groups' (lowest magnitude, step)
+                    std::lock_guard lk(lmu[c]);
+                    put(c, tmp[c], stage[w], wb);
+                    put(c, (void*)vec, stage[w] + wb, all_ - wb);
+                    live[c]->run("tp5_requant", 2u * nt, 1, 1, tmp[c], 40, (void*)w13, (void*)(vec + vh + 120 * 8), 1, nt);
+                    live[c]->run("tp5_requant", 40, 1, 1, (char*)tmp[c] + (size_t)nt * 2 * w1 * 4, nt, (void*)w2_, (void*)(vec + vh + 80 * 8), 0, nt);
+                    live[c]->drain();
+                    x.b13 = x.b2 = 70;
+                }
+                x.w13 = w13, x.w2 = w2_, x.vec = vec;
             }
         });
+        if (u3) for (int c = 0; c < NC; ++c) rt->free(c, tmp[c], kTmp);
         for (int c = 0; c < NC; ++c) {
             std::vector<Exp> t(n_exp + 1);
             for (int e = 0; e <= n_exp; ++e) t[e] = tab[e][c];
@@ -841,20 +877,34 @@ void DeepseekV41Tp5::residual(int card, int row, std::vector<uint16_t>& out) con
     out.resize(HC * H);
     m_->rt->get(card, out.data(), (uint16_t*)m_->B[card].h + (size_t)row * HC * H, HC * H * 2);
 }
-void DeepseekV41Tp5::print_times() const {
-    for (int c : {0, 4}) {
-        std::map<std::string, std::pair<int, double>> sum;
-        double end = 0, busy_to = 0, idle = 0;
-        for (const auto& s : m_->rec[m_->last_S][c]->spans()) {
-            auto& x = sum[s.name];
-            ++x.first, x.second += s.t1 - s.t0;
-            if (s.t0 > busy_to) idle += s.t0 - busy_to;
-            busy_to = std::max(busy_to, s.t1);
-            end = std::max(end, s.t1);
-        }
-        std::printf("card %d, %d rows: %.0f us, %.0f us between launches\n", c, m_->last_S, end, idle);
-        for (auto& [n, x] : sum) std::printf("  %-18s %4d launches %8.1f us  (%.2f each)\n", n.c_str(), x.first, x.second, x.second / x.first);
+static void print_spans(const std::vector<Rec::Span>& spans, const std::string& what) {
+    std::map<std::string, std::pair<int, double>> sum;
+    double end = 0, busy_to = 0, idle = 0;
+    for (const auto& s : spans) {
+        auto& x = sum[s.name];
+        ++x.first, x.second += s.t1 - s.t0;
+        if (s.t0 > busy_to) idle += s.t0 - busy_to;
+        busy_to = std::max(busy_to, s.t1);
+        end = std::max(end, s.t1);
     }
+    std::printf("%s: %.0f us, %.0f us between launches\n", what.c_str(), end, idle);
+    for (auto& [n, x] : sum) std::printf("  %-18s %4d launches %9.1f us  (%.2f each)\n", n.c_str(), x.first, x.second, x.second / x.first);
+}
+void DeepseekV41Tp5::print_times() const {
+    for (int c : {0, 4}) print_spans(m_->rec[m_->last_S][c]->spans(), "card " + std::to_string(c) + ", " + std::to_string(m_->last_S) + " rows");
+}
+void DeepseekV41Tp5::print_prefill_times() const {
+    if (!m_->pre) return;
+    for (int c = 0; c < NC; ++c) {
+        const auto s = m_->pre->C[c].r->spans(true);
+        if (c == 0 || c == 4) print_spans(s, "prefill, card " + std::to_string(c));
+        if (const char* f = std::getenv("TP5_SPANS"); f && c == 0) {      // every launch of one kernel: start and length in us
+            for (const auto& x : s) if (x.name == f) std::printf(" %.0f+%.0f", x.t0, x.t1 - x.t0);
+            std::printf("\n");
+        }
+    }
+    std::printf("host: %.1f ms waiting for the routing, %.1f ms sorting it\n", m_->pre->t_wait * 1e3, m_->pre->t_route * 1e3);
+    m_->pre->t_wait = m_->pre->t_route = 0;
 }
 
 }  // namespace xe2

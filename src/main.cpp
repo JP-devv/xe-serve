@@ -71,6 +71,7 @@
 #include "xecores_bench.hpp"
 #include "device_topology.hpp"
 #include "deepseek_v41_model.hpp"
+#include "dsv41_tp5_pipe.hpp"
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
 #include "mistral_tool_constraint.hpp"
@@ -10090,7 +10091,8 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
 
 // DeepSeek-V4.1-Flash: prefills the prompt from position 0, then decodes across pipeline stages
 // (with native DSpark mtp.0..2 speculative decoding when dspark_k > 0 and weights are loaded).
-static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
+template <class Pipe>
+static int run_dsv41_session(Pipe& pipe,
                              const std::vector<int>& prompt,
                              int max_tokens,
                              int dspark_k,
@@ -10100,10 +10102,15 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                              const xe2::SamplingParams& sp,
                              const std::string& dump_logits_path,
                              const SessionIO& io_in = {},
-                             DsLineageCache* prefix_cache = nullptr,
+                             xe2::LineagePrefixCache<typename Pipe::PrefixSnap>* prefix_cache = nullptr,
                              int system_prefix_tokens = 0,
                              int think_open_id = -1,
                              Dsv41SlotPool::Turn* turn = nullptr) {
+    using DsLineageCache = xe2::LineagePrefixCache<typename Pipe::PrefixSnap>;
+    constexpr int kMaxVerify = [] {
+        if constexpr (requires { Pipe::kMaxVerify; }) return Pipe::kMaxVerify;
+        else return xe2::DeepseekV41Model::kMaxVerify;
+    }();
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab;
@@ -10147,7 +10154,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     {
         PrefillHoldGuard ph(turn);
         if (pc_active) {
-            xe2::DeepseekV41Pipeline::PrefixSnap snap;
+            typename Pipe::PrefixSnap snap;
             auto m = prefix_cache->match_and_prepare(prompt, use_dspark, &snap);
             cached_tokens = m.matched_len;
             miss_pos = m.miss_pos;
@@ -10259,7 +10266,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         // hundreds of cold NVMe experts in one dependent step (S=12: 350 experts, 2.35 s). XE_DSV41_SOLOSPEC_MAX_VERIFY
         // explicitly raises the cap.
         const int solo_max_drafts = xe2::ds_solo_max_verify(
-            pipe.expert_offloading(), dspark_k, xe2::DeepseekV41Model::kMaxVerify,
+            pipe.expert_offloading(), dspark_k, kMaxVerify,
             std::getenv("XE_DSV41_SOLOSPEC_MAX_VERIFY"));
         int suffix_steps = 0, suffix_accepted = 0;
         int echo_steps = 0, ext_steps = 0, ext_tokens = 0, recycle_steps = 0, chain_steps = 0;
@@ -10288,7 +10295,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             const int rem = std::min(max_tokens - (int)gen.size(), max_seq - pos);
             // Up to 15 drafts: one verify pass holds kMaxVerify rows. --dspark above dspark_block_size chains blocks
             // inside dspark_propose (XE_DSPARK_CHAIN).
-            const int k_cur = std::min(dspark_k, std::min(xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1));
+            const int k_cur = std::min(dspark_k, std::min(kMaxVerify - 1, rem - 1));
             if (k_cur < 1 || pos + block_sz > max_seq || pos + 1 + k_cur > max_seq) {
                 serial_step();
                 continue;
@@ -12175,9 +12182,12 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); DeepSeek-V4.1 accepts up to " +
                                  std::to_string(xe2::kDsPrefillMaxChunk) + " and GLM-5.3/NemoChonk up to 32768");
     }
-    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > xe2::DeepseekV41Model::kMaxSlots ||
+    const bool dsv41_tp5 = dsv41_type && tp_size == xe2::DeepseekV41Tp5::kCards;
+    if (dsv41_tp5 && (pp_set || pp_auto || ep_size > 1 || max_concurrent > 1 || !yoco_keep_arg.empty() || !yoco_mode_arg.empty() || engram_format_arg == "lm4"))
+        throw std::runtime_error("deepseek_v41 --tp 5 keeps every weight on five cards: one request at a time, FP8 Engram tables, no --pp / --ep / --yoco-*");
+    if (dsv41_type && ((tp_size > 1 && !dsv41_tp5) || moe_cache.enabled || max_concurrent > xe2::DeepseekV41Model::kMaxSlots ||
                        suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
-        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split), --dspark 0..15, "
+        throw std::runtime_error("deepseek_v41 supports --pp N|auto or --tp 5 (no --pp-split), --dspark 0..15, "
                                  "--max-concurrent 1.." + std::to_string(xe2::DeepseekV41Model::kMaxSlots) +
                                  " (single GPU), no --moe-cache-slots / --dflash / --loop");
     }
@@ -12707,7 +12717,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
     }
-    if (tp_size > 2) {
+    if (tp_size > 2 && !dsv41_tp5) {
         // --tp 4 runs the generic N-rank peer-store / ascending-rank-sum core (decode, verify,
         // prefill, chunked prefill, multi-slot serve). Everything still specialized to TP2
         // fails closed before model load instead of silently mis-sharding.
@@ -13505,7 +13515,10 @@ static int run_main(int argc, char** original_argv) {
         else if (engram_format_arg == "fp8") po.model.engram_format = xe2::DsEngramFormat::Fp8;
         else if (engram_format_arg == "lm4") po.model.engram_format = xe2::DsEngramFormat::Lm4;
         else throw std::runtime_error("--engram-format must be auto, fp8 or lm4 (got " + engram_format_arg + ")");
-        xe2::DeepseekV41Pipeline pipe(model_dir, po);
+        // Serving and one-shot generation, over the pipeline engine or the five-card one.
+        auto run_ds = [&](auto& pipe) -> int {
+        using Pipe = std::decay_t<decltype(pipe)>;
+        using DsLineageCache = xe2::LineagePrefixCache<typename Pipe::PrefixSnap>;
         int eff_dspark_k = 0;
         if (ds_slots <= 1) {
             if (dspark_set) {
@@ -13555,7 +13568,7 @@ static int run_main(int argc, char** original_argv) {
             const bool ds_pc_on = prefix_cache_enabled && !pipe.yoco_compact();
             const uint64_t ds_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
             const int ds_think_open = tok.reasoning_block(model_type).open_id;
-            if (ds_slots > 1) {
+            if constexpr (std::is_same_v<Pipe, xe2::DeepseekV41Pipeline>) if (ds_slots > 1) {
                 if (pipe.num_stages() != 1 || pipe.ep2()) {
                     throw std::runtime_error("deepseek_v41 --max-concurrent > 1 requires a single full-stack GPU");
                 }
@@ -13604,6 +13617,18 @@ static int run_main(int argc, char** original_argv) {
         pipe.save_hot_profile();
         finish_cli_io(dec);
         return rc;
+        };
+        if (dsv41_tp5) {
+            xe2::Tp5Options to;
+            to.kernel_dir = kernel_dir;
+            to.engram_dirs = engram_dirs;
+            to.max_seq_len = max_seq;
+            to.dspark = !dspark_set || dspark_k > 0;
+            xe2::DeepseekV41Tp5Pipe pipe(model_dir, to);
+            return run_ds(pipe);
+        }
+        xe2::DeepseekV41Pipeline pipe(model_dir, po);
+        return run_ds(pipe);
     }
     if (nemochonk_type) {
         xe2::NemoChonkPipelineOptions po;

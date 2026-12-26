@@ -21,6 +21,8 @@ typedef struct {
 
 
 // ------------------------------------------------------------------------------------------------------------
+// (All MV rows are read, also past M: loads that depend on M made the compiler spill, and once a kernel with scratch
+// memory has run in the context, the wide prompt kernels run up to three times slower. The staged buffers have the room.)
 // EXL3 decode loops: rows of A (fp16, rotated) times one 16-column strip of a 128-column tile, over the blocks
 // b0, b0 + bs, .. < nb. dot[r] = sum_k A[r][k] * w[k][col], the mul1 affine applied once at the end.
 // ------------------------------------------------------------------------------------------------------------
@@ -47,7 +49,7 @@ typedef struct {
         for (int blk = b0; blk < nb; blk += bs) { \
             ushort8 xr[MV]; \
             _Pragma("unroll") \
-            for (int r = 0; r < (MV); ++r) xr[r] = r < M ? intel_sub_group_block_read_us8((AQ const ushort*)(A + (size_t)r * pitch + blk * 128)) : (ushort8)0; \
+            for (int r = 0; r < (MV); ++r) xr[r] = intel_sub_group_block_read_us8((AQ const ushort*)(A + (size_t)r * pitch + blk * 128)); \
             _Pragma("unroll") \
             for (int r = 0; r < (MV); ++r) { \
                 const float8 xf = convert_float8(as_half8(xr[r])); \
@@ -71,6 +73,7 @@ inline void NAME(global const uint* W, ASPACE const half* A, const int pitch, co
 }
 
 #define CASES_EXP(MV) \
+    DEC_CASE(U3, 12, EXL3_BLK_STEP_u3, exl3_tile_f16_raw_from_v4, MV) \
     DEC_CASE(3, 6, EXL3_BLK_STEP_b3, exl3_tile_f16_raw_from_v4, MV) \
     DEC_CASE(4, 8, EXL3_BLK_STEP_b4, exl3_tile_f16_raw_from_v4, MV) \
     DEC_CASE(5, 10, EXL3_BLK_STEP_b5, exl3_tile_f16_raw_from_v4, MV) \
@@ -223,11 +226,11 @@ kernel void tp5_rot(global const ushort* xa, global const float* x2, global cons
     if (p >= G->n_p) return;
     const int b = get_group_id(0) * 8 + get_sub_group_id(), up = b >= NCH, blk = b - up * NCH, lane = get_sub_group_local_id();
     const int r = G->prow[p];
-    global const half* suh = (global const half*)tab[G->pexp[p]].vec + up * HD + blk * 128;
     const float ri = row_rinv(x2, r, eps);
     const ushort8 x = intel_sub_group_block_read_us8(xa + (size_t)r * HD + blk * 128);
     const ushort8 w = intel_sub_group_block_read_us8(nw + blk * 128);
-    const float8 s = convert_float8(as_half8(intel_sub_group_block_read_us8((global const ushort*)suh)));
+    global const Exp* e = tab + G->pexp[p];
+    const float8 s = vec8(e->vec, e->nt, up * NCH + blk);
     float v[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) { v[j] = bfr(bf2f(w[j]) * (bf2f(x[j]) * ri)) * s[j]; fwht16v(&v[j], lane); }
@@ -253,7 +256,7 @@ kernel void tp5_gu(global const Grp* G, global const Exp* tab, global const half
     local float part[2][4][SMAX][8][16];
     local float rt[SMAX][8][16];
     float dot[SMAX];
-    global const uint* W = (global const uint*)x->w13 + (size_t)(tile * 2 + up) * (size_t)(NCH * 2 * bits * 128);
+    global const uint* W = (global const uint*)x->w13 + (size_t)(tile * 2 + up) * (size_t)(NCH * 2 * (bits & 63) * 128);
     DEC_ROWS(dec_g, W, A + ((size_t)p0 * 2 + up) * HD, 2 * HD, M, bits, ks, 4, NCH, n0, ch, dot)
     for (int r = 0; r < M; ++r) { fwht16v(&dot[r], lane); intel_sub_group_block_write((local uint*)&part[up][ks][r][ns][0], as_uint(dot[r])); }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -270,11 +273,7 @@ kernel void tp5_gu(global const Grp* G, global const Exp* tab, global const half
             #pragma unroll
             for (int j = 0; j < 8; ++j) s[q][j] = t[j];
         }
-        global const half* v5 = (global const half*)x->vec + 3 * HD;
-        const int c = tile * 128 + n0;
-        const float h1 = convert_float(as_half(intel_sub_group_block_read_us((global const ushort*)(v5 + c))));
-        const float h3 = convert_float(as_half(intel_sub_group_block_read_us((global const ushort*)(v5 + nt * 128 + c))));
-        const float h2 = convert_float(as_half(intel_sub_group_block_read_us((global const ushort*)(v5 + nt * 256 + c))));
+        const float h1 = vec1(x->vec, nt, VEC_TILES + tile, ns), h3 = vec1(x->vec, nt, VEC_TILES + nt + tile, ns), h2 = vec1(x->vec, nt, VEC_TILES + 2 * nt + tile, ns);
         const float gv = exl3_h8_row(s[0][0], s[0][1], s[0][2], s[0][3], s[0][4], s[0][5], s[0][6], s[0][7], ns) * h1;
         const float uv = exl3_h8_row(s[1][0], s[1][1], s[1][2], s[1][3], s[1][4], s[1][5], s[1][6], s[1][7], ns) * h3;
         float a = silu_f(fmin(gv, 10.0f)) * clamp(uv, -10.0f, 10.0f) * h2;
@@ -305,11 +304,11 @@ kernel void tp5_down(global const Grp* G, global const Exp* tab, global const ha
         global const Exp* x = tab + G->ue[u];
         const int M = G->un[u], p0 = G->up0[u], bits = x->b2, nt = x->nt;
         float dot[SMAX];
-        global const uint* W = (global const uint*)x->w2 + (size_t)tile * (size_t)(nt * 2 * bits * 128);
+        global const uint* W = (global const uint*)x->w2 + (size_t)tile * (size_t)(nt * 2 * (bits & 63) * 128);
         DEC_ROWS(dec_g, W, Act + (size_t)p0 * 512, 512, M, bits, 0, 1, nt, n0, ch, dot)
         for (int r = 0; r < M; ++r) { fwht16v(&dot[r], lane); intel_sub_group_block_write((local uint*)&part[par][r][ns][0], as_uint(dot[r])); }
         barrier(CLK_LOCAL_MEM_FENCE);
-        const float sv = convert_float(as_half(intel_sub_group_block_read_us((global const ushort*)x->vec + 2 * HD + tile * 128 + n0)));
+        const float sv = vec1(x->vec, nt, VEC_SVH2 + tile, ns);
         for (int r = 0; r < M; ++r) {
             const float8 t = as_float8(intel_sub_group_block_read8((local const uint*)&part[par][r][0][0]));
             local uint* q = (local uint*)&res[G->prow[p0 + r]][ns][0];
@@ -1189,7 +1188,7 @@ kernel void tp5p_attn(global const ushort* q, global const ushort* win, global c
                       global ushort* out) {
     const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0);
     const int pos = pos0 + r;
-    local int ids[64];
+    local int ids_[2][64];               // by turns: a slower thread may still read the last segment's while the next one's are written
     local float m_slm[16][16];
     local ushort p_slm[2][4][8][16];
     global const uint* qp = (global const uint*)(q + (size_t)r * 8192);
@@ -1201,6 +1200,7 @@ kernel void tp5p_attn(global const ushort* q, global const ushort* win, global c
     __attribute__((opencl_unroll_hint(1)))
     for (int seg = 0; seg < nseg; ++seg) {
         const int in_win = seg < 2;
+        local int* ids = ids_[seg & 1];
         if (lid < 64) {
             const int p = pos - 127 + seg * 64 + lid;      // absolute; rows are stored from pos0 - 128 on
             ids[lid] = in_win ? (p >= 0 ? p - (pos0 - 128) : -1) : topk[(size_t)r * 512 + (seg - 2) * 64 + lid];

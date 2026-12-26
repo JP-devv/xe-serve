@@ -71,12 +71,13 @@ public:
             float conf = 0.0f;
             e_.draft_row(i, prev, need ? &conf : nullptr);
             if (need && !gate.admit(i, conf)) { info_.gate_stopped = true; break; }
-            auto slice = [&](int c) { return e_.draft_logits(c); };
+            const float* slice[DeepseekV41Tp5::kCards];
+            for (int c = 0; c < DeepseekV41Tp5::kCards; ++c) slice[c] = e_.draft_logits(c);
             if (greedy) {
                 float best = -std::numeric_limits<float>::infinity();
                 for (int c = 0; c < DeepseekV41Tp5::kCards; ++c) {
                     int at;
-                    const float v = tp5_host::max_at(slice(c), DeepseekV41Tp5::kVocabSlice, at);
+                    const float v = tp5_host::max_at(slice[c], DeepseekV41Tp5::kVocabSlice, at);
                     if (v > best) best = v, prev = c * DeepseekV41Tp5::kVocabSlice + at;
                 }
             } else {
