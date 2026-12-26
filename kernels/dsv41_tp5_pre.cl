@@ -124,7 +124,7 @@ typedef struct { int e, m, p0, pad; } Chunk;
 
 // The gate and up inputs of pairs 8 g .. 8 g + 7. Grid (2 K halves, pairs / 8), local 20 sub-groups. Eight pairs a thread:
 // every store fills its cache lines.
-WGS(320) SGA
+WGS(320) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_rot(global const ushort* xa, global const float* x2, global const ushort* nw, global const int2* pair,
                      const int p_first, global const Exp* tab, global half* A, global float* asum, const float eps) {
     const int g8 = get_group_id(1), kh = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), blk = kh * 20 + sg;
@@ -184,7 +184,7 @@ kernel void tp5p_rot(global const ushort* xa, global const float* x2, global con
 
 // Gate and up of (tile, chunk), SwiGLU, and the staged input of the down projection:
 // Act[p / 8][tile][pair][half][p & 7][16], act_sum[p][tile]. Grid (4, chunks).
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_gu(global const Chunk* chunk, const int c_first, const int p_first, global const Exp* tab, global const half* A,
                     global const float* asum, global half* Act, global float* act_sum) {
     // the group sits on one core: its 16 threads (4 tiles x gate / up x 2 halves) share the staged inputs through the L1
@@ -242,7 +242,7 @@ kernel void tp5p_gu(global const Chunk* chunk, const int c_first, const int p_fi
 }
 
 // Down projection of (out tile, chunk), weighted: y[p][H] fp16. Grid (40, chunks).
-WGS(32) SGA
+WGS(32) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_down(global const Chunk* chunk, const int c_first, const int p_first, global const float* pw, global const Exp* tab,
                       global const half* Act, global const float* act_sum, global half* y) {
     const Chunk ck = chunk[c_first + get_group_id(1)];
@@ -286,7 +286,7 @@ kernel void tp5p_down(global const Chunk* chunk, const int c_first, const int p_
 }
 
 // Adds a batch's pairs to the rows' partial sums: row r owns list[at[r] .. at[r + 1]). Grid (5 * rows), local 128.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_acc(global const half* y, global const int* at, global const int* list, const int p_first, const int first,
                      global float* part, const int rows) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
@@ -304,7 +304,7 @@ kernel void tp5p_acc(global const half* y, global const int* at, global const in
 // ------------------------------------------------------------------------------------------------------------
 // Staged input of a dense projection. mode 1: bf16 rows normalised with x2 / nw   2: bf16 rows as they are
 // 3: bf16 rows normalised over their K = kbs * 128 values (ksl == 1)   4: tp5p_att's rows as they are. Grid (ksl, ceil(rows / 8)), local kbs sub-groups.
-SGA kernel void tp5p_rotin(global const ushort* in, const int in_stride, const int mode, global const float* x2, global const ushort* nw,
+__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5p_rotin(global const ushort* in, const int in_stride, const int mode, global const float* x2, global const ushort* nw,
                            global const half* suh, const int kbs, const int nb, global half* A, global float* asum, const int rows, const float eps) {
     // eight rows a thread: every store fills its cache lines
     const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), ks = get_group_id(0), sg = get_sub_group_id(), blk = ks * kbs + sg, lane = get_sub_group_local_id();
@@ -381,7 +381,7 @@ SGA kernel void tp5p_rotin(global const ushort* in, const int in_stride, const i
     intel_sub_group_block_write8(o + (size_t)(blk * 4 + (P)) * 256, as_uint8(B0)); \
     intel_sub_group_block_write8(o + (size_t)(blk * 4 + (P)) * 256 + 128, as_uint8(B1)); }
 #define UNPACK_CASE(BITS, RPB, BM, TF_) case BITS: { const int tot = nb * (RPB); for (int blk = b0; blk < b1; ++blk) { BM(W, tot, blk, TF_, UNPACK) } } break;
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_unpack(global const uint* w, const int tile_words, const int bits, const int nb, global uint* out) {
     const int tile = get_group_id(0), ns = get_sub_group_id(), n0 = ns * 16, ch = get_sub_group_local_id() >> 3, N = 128;
     const int b0 = get_group_id(1) * 4, b1 = min(nb, b0 + 4);
@@ -398,7 +398,7 @@ kernel void tp5p_unpack(global const uint* w, const int tile_words, const int bi
 // post 0: bf16 rows out[r][stride]   1: attention queries (RoPE)   2: index queries (RoPE, fp4, DPAS layout of tp5_ixscore)
 //      3: fp32 rows. A thread takes 32 rows of half a tile; a work-group (one core) 256 rows of two tiles, so that its
 //      threads share both operands through the L1. Grid (ceil(rows / 256), ceil(tiles / 2)).
-WGS(512) SGA
+WGS(512) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_gemm(global const uint* W, global const half* svh, global const half* A, const int nb, const int tiles, const int rows,
                       const int post, global const float* cs, const int stride, global void* out) {
     const int gt = get_group_id(1), gr = get_group_id(0);
@@ -523,7 +523,7 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
     w0 |= (c[30] & 3u) << 30; w2 |= (c[30] >> 2) << 30; w1 |= (c[31] & 3u) << 30; w2 |= (c[31] >> 2) << 31; \
     global uint* o = dst + (size_t)tile * (size_t)(nb * 12 * 128) + (size_t)(blk * 12 + (P) * 3) * 128 + n0; \
     intel_sub_group_block_write(o, w0); intel_sub_group_block_write(o + 128, w1); intel_sub_group_block_write(o + 256, w2); }
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_requant(global const uint* src, const int nb, global uint* dst, global float* sv, const int interleaved, const int nt) {
     const int tile = get_group_id(0), n0 = get_sub_group_id() * 16, ch = get_sub_group_local_id() >> 3, N = 128, tot = nb * 16;
     global const uint* W = src + (size_t)tile * (size_t)(tot * 128);
@@ -538,7 +538,7 @@ kernel void tp5_requant(global const uint* src, const int nb, global uint* dst, 
 // Router scores of prompt rows: sqrt(softplus(x . gate)), 64 experts and eight rows a thread. Grid (E / 64, ceil(rows / 8)),
 // local 8 K slices. gate: bf16 pairs [E / 16][HD / 2][16].
 // ------------------------------------------------------------------------------------------------------------
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_route(global const ushort* xa, global const float* x2, global const ushort* nw, global const uint* gate, global float* out,
                        const int rows, const float eps) {
     const int g = get_group_id(0) * 4, sg = get_sub_group_id(), r0 = get_group_id(1) * 8, S = min(rows - r0, 8);
@@ -585,7 +585,7 @@ kernel void tp5p_route(global const ushort* xa, global const float* x2, global c
 // The 24 mix functionals of a sub-block as bf16 pairs, each the sum of two bf16 values (16 bits of mantissa), so that DPAS
 // can apply them: f[ch][copy * 8 + step][3 strips][8 pairs][16]; strips: hi 0..15 | hi 16..23, lo 0..7 | lo 8..23.
 // Grid (NCH): local 4 copies.
-WGS(64) SGA
+WGS(64) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_fnv(global const float* fn, global uint* f) {
     const int ch = get_group_id(0), c = get_sub_group_id(), lane = get_sub_group_local_id();
     global const uint* p = (global const uint*)fn + (size_t)c * HD + ch * 128;
@@ -610,7 +610,7 @@ kernel void tp5p_fnv(global const float* fn, global uint* f) {
 }
 
 // tp5_mix1 for prompt rows. Grid (NCH / 8, ceil(rows / 8)): a thread takes eight rows of one 128-column chunk.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float* part, const int rows) {
     const int r0 = get_group_id(1) * 8, S = min(rows - r0, 8), ch = get_group_id(0) * 8 + get_sub_group_id(), lane = get_sub_group_local_id();
     h += (size_t)r0 * (HC * HD) + ch * 128; part += ((size_t)r0 * NCH + ch) * MIXS;
@@ -649,7 +649,7 @@ kernel void tp5p_mix1(global const ushort* h, global const uint* f, global float
 // rows: slot d & 7, then d >> 3.
 // ------------------------------------------------------------------------------------------------------------
 // Grid (ceil(n / 16)): a latent a thread.
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int n, global ushort* out) {
     const int id = get_group_id(0) * 16 + get_sub_group_id(), lane = get_sub_group_local_id();
     if (id >= n) return;
@@ -666,7 +666,7 @@ kernel void tp5p_kvdec(global const uint* kc, global const uchar* ks, const int 
 
 // tp5_ixscore for prompt rows: 32 keys and eight rows a thread, so that a row's queries are read once for 32 keys. Grid (key
 // stride, ceil(rows / 8)).
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_ixscore(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is,
                          global const PreHdr* st, const int ratio, const int first, const int rows, const int cap, const float wscale,
                          global ushort* out) {

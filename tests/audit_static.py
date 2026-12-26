@@ -1694,7 +1694,8 @@ def check_no_raw_ze_mem_free():
     files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
     for path in files:
         bn = os.path.basename(path)
-        if bn in ("l0_runtime.cpp", "l0_runtime.hpp"):
+        # dsv41_tp5_rt.hpp is the five-card engine's own runtime: its memory never passes through L0Runtime or its dispatch cache
+        if bn in ("l0_runtime.cpp", "l0_runtime.hpp", "dsv41_tp5_rt.hpp"):
             continue
         raw = open(path).read()
         nc = _blank_cpp_comments_and_strings(raw)

@@ -706,7 +706,7 @@ struct DeepseekV41Tp5::Impl {
             }
             b.hjobs = put_new(c, jobs.data(), jobs.size() * sizeof(Job));
         }
-        for (auto p : stage) zeMemFree(rt->ctx, p);
+        for (auto p : stage) rt->free_host(p);
         embed = want("embed.weight", "BF16").data;
         load_rope(dir);
         load_engram(dir);

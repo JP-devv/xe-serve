@@ -19,7 +19,7 @@ inline ushort4 att_fp4(global const uint* kc, global const uchar* ks, const int 
 // One row a group: 128 window rows and, with picks, up to 512 latents. Scores: a thread takes 8 window rows and 32 latents
 // for all heads, 64 values at a time, so the queries are read once. Values: a thread takes 32 of the 512 for all heads.
 // q[row][head 16][512] bf16; win[row - pos0 + 128][512]; out[row][head][512], ordered like the window rows.
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void ATT_NAME(global const ushort* q, global const ushort* win,
 #if ATT_FP4
                      global const uint* kc, global const uchar* ks,

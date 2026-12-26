@@ -32,6 +32,7 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 | [`RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md) | Mandatory quality, MBU, parity (`ndiff = 0`), KL, and disclosure gates for every release. | Not cutting or verifying a release. |
 | [`DRAFTING-ARCHITECTURE.md`](DRAFTING-ARCHITECTURE.md) | How `1207` MTP, DFlash-2, Glimpse v1, Depth-3 MTP, DSpark, and SoloSpec work under the hood. | Not tuning or developing drafters. |
 | [`MUSE-BATCHING.md`](MUSE-BATCHING.md) | Meta Muse Glimmer 1.5 continuous batching (`C=2..4`) and joint DFlash-2 + Vision cache. | Not serving Muse Glimmer concurrently. |
+| [`DSV41-TP5.md`](DSV41-TP5.md) | DeepSeek-V4.1-Flash EXL3 2.25 bpw resident on five B70 (`--tp 5`): how to run it, measured rates, layout, tuning notes. | Fewer than five cards. |
 | [`DEEPSEEK-V41-FLASH-CHECKPOINT-SCHEMA.md`](DEEPSEEK-V41-FLASH-CHECKPOINT-SCHEMA.md) | Exact `1017` vs `1214` tensor layout, Engram schema, and YOCO/CED layer map. | Not debugging DeepSeek-V4.1 loaders. |
 | [`UPGRADING.md`](UPGRADING.md) | General native & Docker upgrade instructions and rollback steps. | Using `xe-serve update` directly. |
 | [`docs/adr/`](adr/) | Architecture Decision Records (ADRs) for long-term engine design choices. | Not changing core architecture. |

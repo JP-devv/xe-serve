@@ -190,7 +190,6 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
     }
     b.cn = nc - b.c0, b.pn = np - b.p0;
     p.batches.push_back(b);
-    if (std::getenv("TP5_FILL")) std::fprintf(stderr, "fill %d rows %d chunks %d pairs %zu batches\n", n, nc, np, p.batches.size());
     if (nc > P::MAXC || np > P::MAXP || (int)p.batches.size() > P::MAXB) throw std::runtime_error("tp5: routing lists too long");
     for (int r = 0; r < n; ++r)
         for (int k = 0; k < TOPK; ++k) {
@@ -373,7 +372,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             }
             const int vis = ra ? (pos0 + n) / ra : 0;
             void *qf = rows(m.q, ff, 16384), *wf = rows(m.lin, ff, 1024), *tf = rows(m.topk, ff, 2048), *cf = rows(cs, ff, 256);
-            if (std::getenv("TP5_ATT4") ? ra != 0 : (size_t)vis > p.att_rows) {
+            if ((size_t)vis > p.att_rows) {
                 r.run("tp5p_att4", (uint32_t)nf, 1, 1, qf, wf, src.kc, src.ks, tf, pos0 + ff, 1, y.sink, cf, m.o);
             } else {
                 if (ra) r.run("tp5p_kvdec", (uint32_t)(vis + 15) / 16, 1, 1, src.kc, src.ks, vis, m.A), r.barrier();

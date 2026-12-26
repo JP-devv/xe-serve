@@ -20,6 +20,12 @@
 
 namespace tp5 {
 
+template <class T>
+T desc(ze_structure_type_t t) {      // a zeroed Level Zero structure of type t
+    T d{};
+    d.stype = t;
+    return d;
+}
 inline void zck(ze_result_t r, const char* what) {
     if (r == ZE_RESULT_SUCCESS) return;
     char b[200];
@@ -49,17 +55,17 @@ public:
         zck(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
         uint32_t n = 1;
         zck(zeDriverGet(&n, &drv), "zeDriverGet");
-        ze_context_desc_t cd{ZE_STRUCTURE_TYPE_CONTEXT_DESC};
+        auto cd = desc<ze_context_desc_t>(ZE_STRUCTURE_TYPE_CONTEXT_DESC);
         zck(zeContextCreate(drv, &cd, &ctx), "zeContextCreate");
         n = 0;
         zck(zeDeviceGet(drv, &n, nullptr), "zeDeviceGet");
         std::vector<ze_device_handle_t> d(n);
         zck(zeDeviceGet(drv, &n, d.data()), "zeDeviceGet");
         for (auto h : d) {
-            ze_device_properties_t p{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2};
+            auto p = desc<ze_device_properties_t>(ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2);
             zck(zeDeviceGetProperties(h, &p), "zeDeviceGetProperties");
             if (p.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) continue;
-            ze_pci_ext_properties_t pci{ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES};
+            auto pci = desc<ze_pci_ext_properties_t>(ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES);
             zck(zeDevicePciGetPropertiesExt(h, &pci), "zeDevicePciGetPropertiesExt");
             Card c;
             c.dev = h;
@@ -74,11 +80,11 @@ public:
         for (auto& c : cards) {
             uint32_t g = 0;
             zck(zeDeviceGetCommandQueueGroupProperties(c.dev, &g, nullptr), "queue groups");
-            std::vector<ze_command_queue_group_properties_t> gp(g, {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES});
+            std::vector<ze_command_queue_group_properties_t> gp(g, desc<ze_command_queue_group_properties_t>(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES));
             zck(zeDeviceGetCommandQueueGroupProperties(c.dev, &g, gp.data()), "queue groups");
             for (uint32_t i = 0; i < g; ++i)
                 if (gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) { c.ord = i; break; }
-            ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+            auto qd = desc<ze_command_queue_desc_t>(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC);
             qd.ordinal = c.ord;
             qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
             zck(zeCommandQueueCreate(ctx, c.dev, &qd, &c.q), "zeCommandQueueCreate");
@@ -96,7 +102,7 @@ public:
         if (!f) throw std::runtime_error("tp5: cannot open " + path);
         std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
         for (auto& c : cards) {
-            ze_module_desc_t md{ZE_STRUCTURE_TYPE_MODULE_DESC};
+            auto md = desc<ze_module_desc_t>(ZE_STRUCTURE_TYPE_MODULE_DESC);
             md.format = ZE_MODULE_FORMAT_NATIVE;
             md.inputSize = b.size();
             md.pInputModule = b.data();
@@ -108,11 +114,11 @@ public:
             zck(zeModuleGetKernelNames(m, &n, names.data()), "kernel names");
             for (auto nm : names) {
                 if (!std::strncmp(nm, "Intel_", 6)) continue;
-                ze_kernel_desc_t kd{ZE_STRUCTURE_TYPE_KERNEL_DESC};
+                auto kd = desc<ze_kernel_desc_t>(ZE_STRUCTURE_TYPE_KERNEL_DESC);
                 kd.pKernelName = nm;
                 ze_kernel_handle_t k;
                 zck(zeKernelCreate(m, &kd, &k), nm);
-                ze_kernel_properties_t kp{ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+                auto kp = desc<ze_kernel_properties_t>(ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES);
                 zck(zeKernelGetProperties(k, &kp), nm);
                 if (kp.spillMemSize) std::fprintf(stderr, "tp5: kernel %s spills %u B\n", nm, kp.spillMemSize);
                 if (kp.requiredGroupSizeX) zck(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ), nm);
@@ -123,17 +129,17 @@ public:
     }
 
     void* dev(int c, size_t bytes, size_t align = 4096) {
-        ze_device_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
-        ze_relaxed_allocation_limits_exp_desc_t rl{ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC};
+        auto d = desc<ze_device_mem_alloc_desc_t>(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC);
+        auto rl = desc<ze_relaxed_allocation_limits_exp_desc_t>(ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC);
         rl.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
         d.pNext = &rl;
         void* p = nullptr;
         zck(zeMemAllocDevice(ctx, &d, bytes, align, cards[c].dev, &p), "zeMemAllocDevice");
         zck(zeContextMakeMemoryResident(ctx, cards[c].dev, p, bytes), "resident");
         cards[c].allocated += bytes;
-        if (std::getenv("TP5_ALLOC")) std::fprintf(stderr, "alloc %d %p %zu\n", c, p, bytes);      // to place a fault address
         return p;
     }
+    void free_host(void* p) { zck(zeMemFree(ctx, p), "zeMemFree"); }
     void free(int c, void* p, size_t bytes) { zck(zeMemFree(ctx, p), "zeMemFree"); cards[c].allocated -= bytes; }
     // Written by the other cards (uncached stores): resident on all of them, exported as the peer path expects.
     void* mailbox(int c, size_t bytes) {
@@ -145,7 +151,7 @@ public:
         return p;
     }
     void* host(size_t bytes) {
-        ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
+        auto d = desc<ze_host_mem_alloc_desc_t>(ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC);
         void* p = nullptr;
         zck(zeMemAllocHost(ctx, &d, bytes, 4096, &p), "zeMemAllocHost");
         for (auto& c : cards) zck(zeContextMakeMemoryResident(ctx, c.dev, p, bytes), "host residency");
@@ -157,12 +163,12 @@ public:
     void send(int c, void* dst, const void* src, size_t n) { zck(zeCommandListAppendMemoryCopy(cards[c].blt, dst, src, n, nullptr, 0, nullptr), "send"); }
     void sent(int c) { zck(zeCommandListHostSynchronize(cards[c].blt, 20000000000ull), "sent"); }
     ze_event_handle_t flag(int c) {      // a host-visible event
-        ze_event_pool_desc_t pd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC};
+        auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
         pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
         pd.count = 1;
         ze_event_pool_handle_t pool;
         zck(zeEventPoolCreate(ctx, &pd, 1, &cards[c].dev, &pool), "flag pool");
-        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC};
+        auto ed = desc<ze_event_desc_t>(ZE_STRUCTURE_TYPE_EVENT_DESC);
         ed.signal = ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
         ze_event_handle_t e;
         zck(zeEventCreate(pool, &ed, &e), "flag");
@@ -177,16 +183,16 @@ class Rec {
 public:
     Rec(Rt& rt, int card, bool timed = false, bool live = false) : rt_(&rt), c_(card), timed_(timed) {
         if (live) {
-            ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+            auto qd = desc<ze_command_queue_desc_t>(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC);
             qd.ordinal = rt.cards[card].ord;
             qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
             zck(zeCommandListCreateImmediate(rt.ctx, rt.cards[card].dev, &qd, &cl_), "zeCommandListCreateImmediate");
             return;
         }
-        ze_command_list_desc_t d{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+        auto d = desc<ze_command_list_desc_t>(ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC);
         d.commandQueueGroupOrdinal = rt.cards[card].ord;
         zck(zeCommandListCreate(rt.ctx, rt.cards[card].dev, &d, &cl_), "zeCommandListCreate");
-        ze_fence_desc_t fd{ZE_STRUCTURE_TYPE_FENCE_DESC};
+        auto fd = desc<ze_fence_desc_t>(ZE_STRUCTURE_TYPE_FENCE_DESC);
         zck(zeFenceCreate(rt.cards[card].q, &fd, &fence_), "zeFenceCreate");
     }
     template <class... A>
@@ -245,12 +251,12 @@ private:
     ze_event_handle_t event(const char* name) {
         const size_t i = ev_.size();
         if (i % 1024 == 0) {
-            ze_event_pool_desc_t pd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC};
+            auto pd = desc<ze_event_pool_desc_t>(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC);
             pd.flags = ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP | ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
             pd.count = 1024;
             zck(zeEventPoolCreate(rt_->ctx, &pd, 1, &rt_->cards[c_].dev, &pool_), "event pool");
         }
-        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC};
+        auto ed = desc<ze_event_desc_t>(ZE_STRUCTURE_TYPE_EVENT_DESC);
         ed.index = (uint32_t)(i % 1024);
         ze_event_handle_t e;
         zck(zeEventCreate(pool_, &ed, &e), "event");

@@ -111,7 +111,7 @@ DEF_DEC(dec_l8, local, 8, float8, CASES_LIN)
 // dot products (the indexer's head weights); raw = 2: the fp32 dot products (bf16 compressor weights).
 // Grid (E/16, ceil(rows / 8)), local 256; out [row][512].
 // ------------------------------------------------------------------------------------------------------------
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_route_score(global const ushort* xa, global const float* x2, global const ushort* nw,
                             global const uint* gate, global float* out, const int rows, const int raw, const float eps) {
     const int g = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), r0 = get_group_id(1) * SMAX;
@@ -145,7 +145,7 @@ kernel void tp5_route_score(global const ushort* xa, global const float* x2, glo
 // Top-k of every row, then the unique experts with their (row, weight) pairs. One work-group of 256.
 // us[u]: the slot (0..7) of the down projection that sums the expert; the shared expert (wide codes, every row) counts
 // as three.
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_route_pick(global const float* score, global const float* bias, global Grp* G, const int S, const int E,
                            const int K, const float scale) {
     const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), id = get_local_id(0);
@@ -219,7 +219,7 @@ kernel void tp5_route_pick(global const float* score, global const float* bias, 
 }
 
 // x * w * rinv * suh, H128 per block, fp16: the gate and up inputs of every pair. Grid (10, pairs), local 128.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_rot(global const ushort* xa, global const float* x2, global const ushort* nw, global const Grp* G,
                     global const Exp* tab, global half* A, const float eps) {
     const int p = get_group_id(1);
@@ -243,7 +243,7 @@ kernel void tp5_rot(global const ushort* xa, global const float* x2, global cons
 
 // Gate and up of one (tile, expert), SwiGLU, and the rotated input of the down projection. Grid (1, 4, max experts),
 // local 1024: gate / up x 4 K slices x 8 column strips.
-WGS(1024) SGA
+WGS(1024) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_gu(global const Grp* G, global const Exp* tab, global const half* A, global half* Act) {
     const int u = get_group_id(2), tile = get_group_id(1);
     if (u >= G->n_u) return;
@@ -290,7 +290,7 @@ kernel void tp5_gu(global const Grp* G, global const Exp* tab, global const half
 
 // Down projection by output tile: every expert of one slot, weighted and summed per row. Grid (40, P), local 128;
 // out [P][SMAX][HD] fp32.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_down(global const Grp* G, global const Exp* tab, global const half* Act, global float* out, const int S) {
     const int tile = get_group_id(0), split = get_group_id(1), P = get_num_groups(1);
     const int ns = get_sub_group_id(), lane = get_sub_group_local_id(), ch = lane >> 3, n0 = ns * 16;
@@ -334,7 +334,7 @@ typedef struct {
     int bits, kb, in_mode, post, P, in_stride, part_stride, out_stride, part_out, tile_words, pad[2];
 } Job;
 
-WGS(512) SGA
+WGS(512) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_lin(global const Job* jobs, global const uint* wgmap, const int S, const float eps) {
     const uint m = wgmap[get_group_id(0)];
     global const Job* J = jobs + (m >> 24);
@@ -448,7 +448,7 @@ kernel void tp5_lin(global const Job* jobs, global const uint* wgmap, const int 
 }
 
 // Step data and embedding rows (host memory) to the card; the four copies start equal. Grid (5 * S).
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_begin(global const Step* hs, global Step* ds, global const ushort* emb, global ushort* h, global ushort* xa,
                       global float* x2, const int S) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
@@ -470,7 +470,7 @@ kernel void tp5_begin(global const Step* hs, global Step* ds, global const ushor
 // mHC: 24 mixes and |h|^2 of every row by 128-column chunks (grid (NCH, ceil(rows / 8))), then the Sinkhorn split (grid S).
 // mix[row][32]: pre[4] post[4] comb[4][4].
 // ------------------------------------------------------------------------------------------------------------
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_mix1(global const ushort* h, global const float* fn, global float* part, const int rows) {
     const int r0 = get_group_id(1) * SMAX, S = min(rows - r0, SMAX);
     h += (size_t)r0 * (HC * HD); part += (size_t)r0 * NCH * MIXS;
@@ -506,7 +506,7 @@ kernel void tp5_mix1(global const ushort* h, global const float* fn, global floa
     }
 }
 
-WGS(16) SGA
+WGS(16) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_mix2(global const float* part, global const float* sb, global float* mix, const float eps, const float hc_eps,
                      const int iters) {
     const int t = get_group_id(0), l = get_sub_group_local_id();
@@ -550,7 +550,7 @@ kernel void tp5_mix2(global const float* part, global const float* sb, global fl
 
 // The sum of the five cards' partial outputs, then the residual and the next sub-block's input. Grid (5 * S).
 // mute4: card 4 has nothing to add. Order ((p0 + p1) + p4) + (p2 + p3) of the fp16 partials: equal bits everywhere.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_sum(global const float* part, const int P, const int part_stride, const int S, const int card, const int mute4,
                     const int par, const ulong b0, const ulong b1, const ulong b2, const ulong b3, const ulong b4, global int* err,
                     global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
@@ -591,13 +591,13 @@ kernel void tp5_sum(global const float* part, const int P, const int part_stride
 // Engram: rows from the SSD (e4m3 codes, e8m0 scales per 32) -> bf16 [row][6144]; card i < 4 gates copy i with its key,
 // card 4 holds the value; everybody applies both.
 // ------------------------------------------------------------------------------------------------------------
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_eg_rows(global const uchar* codes, global const uchar* scales, global ushort* out) {
     const int i = get_global_id(0);
     out[i] = f2bf(e4m3_to_f(codes[i]) * e8m0_to_f(scales[i >> 5]));
 }
 
-WGS(512) SGA
+WGS(512) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_eg_gate(global const ushort* h, global const float* part, const int P, const int part_stride,
                         global const float* wqk, global float* gate, const int card, const float eps) {
     const int r = get_group_id(0), sg = get_sub_group_id();
@@ -618,7 +618,7 @@ kernel void tp5_eg_gate(global const ushort* h, global const float* part, const 
     }
 }
 
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_eg_inject(global const float* part, const int P, const int part_stride, global const float* gate, const int S,
                           const int card, const int par, const ulong b0, const ulong b1, const ulong b2, const ulong b3,
                           const ulong b4, global int* err, global ushort* h, global const float* mix, global ushort* xa,
@@ -687,7 +687,7 @@ inline float2 rope2(const float2 v, global const float* cs, const int p) {
     return (float2)(bfr(v.s0 * c - v.s1 * s), bfr(v.s0 * s + v.s1 * c));
 }
 
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_kvwin(global const float* part, const int P, const int part_stride, global const ushort* nw,
                       global const Step* st, global const float* cs, global ushort* win, const int wbase, const int wmask,
                       const float eps) {
@@ -709,7 +709,7 @@ kernel void tp5_kvwin(global const float* part, const int P, const int part_stri
 
 // Compressor: the pooled, normalised latent of every row that completes a group (bf16 to lat[row]), then RoPE and fp4
 // (csg: the row's group position) into the compressed KV. raw[2][16][512]: the last positions' kv / gate values (ratio 2 pairs may span calls).
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_latent(global const float* kv, const int Pk, global const float* sc, const int Ps, const int part_stride,
                        global const ushort* nw, global const Step* st, global const float* csg, const int ratio, global float* raw,
                        global ushort* lat, global uchar* kc, global uchar* ks, const float eps) {
@@ -750,7 +750,7 @@ kernel void tp5_latent(global const float* kv, const int Pk, global const float*
 }
 
 // Index key of every completed group: wk . latent, norm, RoPE, fp4 (64 B codes + 4 B e8m0 scales).
-WGS(64) SGA
+WGS(64) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_ixkey(global const ushort* lat, global const ushort* wk, global const ushort* nw, global const Step* st,
                       global const float* csg, const int ratio, global uchar* ic, global uchar* is, const float eps) {
     const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), pos = st->pos0 + r;
@@ -780,7 +780,7 @@ kernel void tp5_ixkey(global const ushort* lat, global const ushort* wk, global 
 // ------------------------------------------------------------------------------------------------------------
 inline ushort ord16(const ushort b) { return (b & 0x8000) ? (ushort)~b : (ushort)(b | 0x8000); }
 
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_ixscore(global const ushort* q, global const float* w, global const uint* ic, global const uchar* is,
                         global const Step* st, const int ratio, const int first, const int rows, const int cap, const float wscale,
                         global ushort* out) {
@@ -825,7 +825,7 @@ kernel void tp5_ixscore(global const ushort* q, global const float* w, global co
 }
 
 // Candidate blocks: the best key of each block of 8, the newest block pinned.
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_ixblocks(global const ushort* score, global const Step* st, const int ratio, const int first, const int cap,
                          global ushort* bk) {
     const int r = get_global_id(1), n = (st->pos0 + first + r + 1) / ratio, last = (n - 1) >> 3, G = get_global_size(0);
@@ -840,7 +840,7 @@ kernel void tp5_ixblocks(global const ushort* score, global const Step* st, cons
 // The k largest keys (ties: lower position first). mode 0: positions of the keys, ascending, then -1, to out[row][512]
 // (1: only keys of kept blocks); mode 2: flags to keep[row][block]. One work-group per row, rows from `first` on.
 // The threshold is found four bits at a time: every pass counts the keys at or above 15 candidates.
-SGA kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global const Step* st, const int ratio,
+__attribute__((intel_reqd_sub_group_size(16))) kernel void tp5_ixselect(global const ushort* key, global uchar* keep, global const Step* st, const int ratio,
                              const int first, const int cap, const int k_req, const int mode, global int* out) {
     const int r = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(), NS = get_num_sub_groups();      // NS <= 64
     const int vis = (st->pos0 + first + r + 1) / ratio, n = mode == 2 ? (vis + 7) >> 3 : vis;
@@ -933,7 +933,7 @@ inline ushort4 kv_part4(global const ushort* win, global const uint* kc, global 
     return o;
 }
 
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_attn1(global const ushort* q, global const ushort* win, global const uint* kc, global const uchar* ks,
                       global const int* topk, global const Step* st, const int nwin, global float* part, global float* ml) {
     const int seg = get_group_id(0), r = get_group_id(1), sg = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -1016,7 +1016,7 @@ kernel void tp5_attn1(global const ushort* q, global const ushort* win, global c
 }
 
 // Stage 2: the segments and the sink, inverse RoPE, back to dimension order: o[row][head][512] bf16. Grid (8, S).
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_attn2(global const float* part, global const float* ml, global const float* sink, global const float* csr,
                       const int nseg, global ushort* out) {
     const int t = get_group_id(0) * 16 + get_sub_group_id(), r = get_group_id(1), lane = get_sub_group_local_id();
@@ -1048,7 +1048,7 @@ kernel void tp5_attn2(global const float* part, global const float* ml, global c
 }
 
 // Sum of the K parts of this card's vocabulary slice, to host memory. Grid (N / 128, S), local 128.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_head_sum(global const float* part, const int P, const int part_stride, const int N, global float* out) {
     const int c = get_group_id(0) * 128 + get_sub_group_id() * 16, r = get_group_id(1);
     global const uint* q = (global const uint*)part + (size_t)r * N + c;
@@ -1058,7 +1058,7 @@ kernel void tp5_head_sum(global const float* part, const int P, const int part_s
 }
 
 // Mean of the four copies at a layer's input (DSpark's context rows), tap[row][slot][H]. Grid (5 * S).
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_tap(global const ushort* h, global ushort* tap, const int slot, const int S) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
     if (row >= S) return;
@@ -1078,7 +1078,7 @@ kernel void tp5_tap(global const ushort* h, global ushort* tap, const int slot, 
 }
 
 // The five-card sum alone: bf16 rows and their squares (DSpark's projected context). Grid (5 * S).
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_sum_row(global const float* part, const int P, const int part_stride, const int S, const int card, const int par,
                         const ulong b0, const ulong b1, const ulong b2, const ulong b3, const ulong b4, global int* err,
                         global ushort* xa, global float* x2) {
@@ -1107,7 +1107,7 @@ kernel void tp5_sum_row(global const float* part, const int P, const int part_st
 
 // DSpark's Markov head on this card's vocabulary slice: out[i] = base logit + w2[i] . emb. w2: [N / 16][128][16] pairs.
 // Grid (N / 256), one 16-column strip per sub-group.
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_markov(global const float* base, const int P, const int part_stride, const int N, const int row,
                        global const ushort* emb, global const uint* w2, global float* out) {
     const int g = get_group_id(0) * 16 + get_sub_group_id();
@@ -1123,7 +1123,7 @@ kernel void tp5_markov(global const float* base, const int P, const int part_str
 }
 
 // DSpark's confidence head, hidden part: conf_w . x per row, to host memory. Grid (S).
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5_conf(global const ushort* x, global const float* w, global float* out) {
     const int r = get_group_id(0), i0 = get_local_id(0);
     float a = 0.0f;
@@ -1136,7 +1136,7 @@ kernel void tp5_conf(global const ushort* x, global const float* w, global float
 // Prompt kernels that want 128 registers and many threads (the 256-register ones: dsv41_tp5_pre.cl).
 // ============================================================================================================
 // Routing of every row: expert ids and weights, to host memory. Grid (ceil(rows / 8)), one row per sub-group.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_pick(global const float* score, global const float* bias, const int rows, const int E, const int K, const float scale,
                       global int* oi, global float* ow) {
     const int row = get_group_id(0) * 8 + get_sub_group_id(), lane = get_sub_group_local_id(), nv = E >> 4;
@@ -1169,7 +1169,7 @@ kernel void tp5p_pick(global const float* score, global const float* bias, const
 }
 
 // Window rows: the ring of the decode kernels to / from the chunk's linear window ([0, 128): the rows before the chunk).
-WGS(256) SGA
+WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_window(global ushort* ring, global ushort* lin, const int pos0, const int rows, const int save) {
     const int i = get_group_id(0) * 16 + get_sub_group_id();     // grid 8: 128 rows
     const int p = save ? pos0 + rows - 128 + i : pos0 - 128 + i;
@@ -1204,7 +1204,7 @@ inline uint4 slot_take(global uint4* p, global int* err, const int who) {
     __builtin_IB_lsc_store_global_uint4(p, 0, (uint4)(EMPTY), ST_UCUC);
     return v;
 }
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_send(global const float* part, const int rows, const int card, const ulong b0, const ulong b1, const ulong b2,
                       const ulong b3, const ulong b4) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH, own = row % 5;
@@ -1216,7 +1216,7 @@ kernel void tp5p_send(global const float* part, const int rows, const int card, 
     for (int j = 0; j < 8; ++j) o[j] = as_ushort(tohalf(a[j]));
     __builtin_IB_lsc_store_global_uint4(sumbox_at(box[own], card, row, ch), 0, pack8(o), ST_UCUC);
 }
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_own(global const float* part, const int rows, const int card, const int mute4, const ulong mine, const ulong r0,
                      const ulong r1, const ulong r2, const ulong r3, const ulong r4, global int* err, global ushort* h,
                      global const float* mix, global ushort* xa, global float* x2) {
@@ -1249,7 +1249,7 @@ kernel void tp5p_own(global const float* part, const int rows, const int card, c
     for (int c = 0; c < 5; ++c) if (c != card) __builtin_IB_lsc_store_global_uint4(rowbox_at(box[c], row, ch), 0, v, ST_UCUC);
     hc_step(y, h, mix, xa, x2, row, ch);
 }
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_recv(const int rows, const int card, const ulong mine, global int* err, global ushort* h, global const float* mix,
                       global ushort* xa, global float* x2) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
@@ -1262,7 +1262,7 @@ kernel void tp5p_recv(const int rows, const int card, const ulong mine, global i
 }
 
 // Engram of many rows: card 4 sends the value rows, cards 0..3 their gates (gatebox[source 4][row][16] uint4); then all apply.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_eg_send(global const float* part, global const float* gate, const int rows, const int card, const ulong r0, const ulong r1,
                          const ulong r2, const ulong r3, const ulong r4, const ulong g0, const ulong g1, const ulong g2, const ulong g3,
                          const ulong g4) {
@@ -1287,14 +1287,14 @@ kernel void tp5p_eg_send(global const float* part, global const float* gate, con
     }
 }
 // Gates of the other cards into gates[row][4]. Grid (ceil(rows / 2)): 4 sub-groups a row.
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_eg_gates(global const float* gate, const int rows, const int card, const ulong mine, global int* err, global float* gates) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t >> 2, c = t & 3;
     if (row >= rows) return;
     const float g = c == card ? gate[row] : as_float(slot_take((global uint4*)mine + ((size_t)c * PROWS + row) * 16 + get_sub_group_local_id(), err, c).s0);
     if (get_sub_group_local_id() == 0) gates[row * 4 + c] = g;
 }
-WGS(128) SGA
+WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
 kernel void tp5p_eg_apply(global const float* part, global const float* gates, const int rows, const int card, const ulong mine,
                           global int* err, global ushort* h, global const float* mix, global ushort* xa, global float* x2) {
     const int t = get_group_id(0) * 8 + get_sub_group_id(), row = t / NCH, ch = t % NCH;
