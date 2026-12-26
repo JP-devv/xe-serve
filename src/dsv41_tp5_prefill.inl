@@ -30,7 +30,7 @@ struct DeepseekV41Tp5::Impl::Pre {
         uint16_t* emb;
         uint8_t *cod[2], *sca[2];
         int pos0 = 0, n = 0;
-        std::atomic<int> ready{0};        // 1 + Engram layers whose rows are here
+        std::atomic<int> ready{0};        // 1: embeddings, 2, 3: the rows of the first, second Engram layer
         std::array<int, NL + 1> fk{}, ff{};
     } hs[2];
     int* oi;
@@ -105,7 +105,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
 
 // Host half of a chunk: positions, embeddings, row ranges of every layer, Engram rows from the SSD. `idle` waits until the
 // cards' upload buffers are free.
-void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, const std::function<bool()>& idle) {
+void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, bool first, const std::function<bool()>& idle) {
     auto& s = pre->hs[set];
     s.pos0 = pos0, s.n = n;
     const auto t0 = std::chrono::steady_clock::now();
@@ -139,19 +139,31 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     for (int i = 0; i < 32; ++i) cc[2 * i] = std::cos(q * fc[i]), cc[2 * i + 1] = std::sin(q * fc[i]);
     std::vector<int64_t> er, rows((size_t)n * 24);
     hash.hash(tok, n, pos0, er);
+    auto each = [&](auto f) { for (int c = 0; c < NC; ++c) f(c, pre->C[c]); };
+    // The first chunk starts with its embeddings: layer 0 runs while the first Engram rows are read. The others wait for their
+    // rows before they ask for the upload buffers, which the chunk before them still uses.
+    auto embeddings = [&] { each([&](int c, auto& m) { rt->send(c, m.emb, s.emb, (size_t)n * H * 2); }); };
+    if (first) {
+        if (!idle()) return;
+        embeddings();
+        each([&](int c, auto&) { rt->sent(c); });
+        s.ready.store(1, std::memory_order_release);
+    }
     for (int li = 0; li < 2; ++li) {
         const bool on = (li ? 14 : 1) < opt.layers;
         if (on) {
             for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &er[((size_t)t * 2 + li) * 24], 24 * 8);
-            store->fetch(li, rows.data(), rows.size(), s.cod[li], s.sca[li], n);
+            const auto f0 = std::chrono::steady_clock::now();
+            const size_t before = engram->reads;
+            engram->fetch(li, rows.data(), rows.size(), s.cod[li], s.sca[li]);
+            if (opt.timed_prefill) std::fprintf(stderr, "[tp5] Engram table %d: %zu rows read, %.1f ms\n", li, engram->reads - before, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count());
         }
-        if (li == 0 && !idle()) return;
-        for (int c = 0; c < NC; ++c) {
-            auto& m = pre->C[c];
-            if (li == 0) rt->send(c, m.emb, s.emb, (size_t)n * H * 2);
-            if (on) rt->send(c, m.cod[li], s.cod[li], (size_t)n * 24 * 256), rt->send(c, m.sca[li], s.sca[li], (size_t)n * 24 * 8);
+        if (li == 0 && !first) {
+            if (!idle()) return;
+            embeddings();
         }
-        for (int c = 0; c < NC; ++c) rt->sent(c);
+        if (on) each([&](int c, auto& m) { rt->send(c, m.cod[li], s.cod[li], (size_t)n * 24 * 256), rt->send(c, m.sca[li], s.sca[li], (size_t)n * 24 * 8); });
+        each([&](int c, auto&) { rt->sent(c); });
         s.ready.store(li + 2, std::memory_order_release);
     }
     if (opt.timed_prefill) std::fprintf(stderr, "[tp5] rows %d..: prepared in %.1f ms\n", pos0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -190,6 +202,11 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
     }
     b.cn = nc - b.c0, b.pn = np - b.p0;
     p.batches.push_back(b);
+    if (std::getenv("TP5_FILL")) {      // DEBUG
+        int c64 = 0, n64 = 0, c96 = 0, n96 = 0, c128 = 0, n128 = 0, c256 = 0, n256 = 0, zero = 0;
+        for (int e = 0; e < E; ++e) { const int k = cnt[e], q = (k + 31) / 32; zero += !k; if (k > 64) c64 += q, ++n64; if (k > 96) c96 += q, ++n96; if (k > 128) c128 += q, ++n128; if (k > 256) c256 += q, ++n256; }
+        std::fprintf(stderr, "fill n %d chunks %d pairs %d batches %zu unused %d | >64: %d in %d >96: %d in %d >128: %d in %d >256: %d in %d\n", n, nc, np, p.batches.size(), zero, n64, c64, n96, c96, n128, c128, n256, c256);
+    }
     if (nc > P::MAXC || np > P::MAXP || (int)p.batches.size() > P::MAXB) throw std::runtime_error("tp5: routing lists too long");
     for (int r = 0; r < n; ++r)
         for (int k = 0; k < TOPK; ++k) {
@@ -477,7 +494,7 @@ bool DeepseekV41Tp5::Impl::prefill(const int32_t* tok, int n, int pos0, int chun
             for (int i = 0; i < (int)cut.size(); ++i) {
                 while (done.load(std::memory_order_acquire) < i - 1 && !stop) std::this_thread::sleep_for(std::chrono::microseconds(100));
                 if (stop) return;
-                pre_prepare(i & 1, tok + cut[i].first, pos0 + cut[i].first, cut[i].second, end, [&, i] {
+                pre_prepare(i & 1, tok + cut[i].first, pos0 + cut[i].first, cut[i].second, end, i == 0, [&, i] {
                     for (auto& m : p.C) {      // the upload buffers are free once the chunk before has passed layer 14
                         while (i && zeEventQueryStatus(m.idle) == ZE_RESULT_NOT_READY) {
                             if (stop) return false;
@@ -494,7 +511,7 @@ bool DeepseekV41Tp5::Impl::prefill(const int32_t* tok, int n, int pos0, int chun
     for (int i = 0; i < (int)cut.size() && !p.failed; ++i) {
         if (abort && abort()) { aborted = true; break; }
         auto& s = p.hs[i & 1];
-        while (s.ready.load(std::memory_order_acquire) < 2 && !p.failed) std::this_thread::yield();
+        while (s.ready.load(std::memory_order_acquire) < 1 && !p.failed) std::this_thread::yield();
         if (p.failed) break;
         p.plan_ready = 0;
         std::vector<std::thread> t;

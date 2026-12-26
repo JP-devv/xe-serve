@@ -4,6 +4,7 @@
 
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_tp5_host.hpp"
+#include "dsv41_tp5_engram.hpp"
 #include "dsv41_tp5_rt.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
@@ -112,7 +113,8 @@ struct DeepseekV41Tp5::Impl {
     std::array<CardBuf, NC> B{};
     std::array<std::mutex, NC> up;
     DsEngramHash hash;
-    std::unique_ptr<DsEngramStore> store;
+    std::unique_ptr<DsEngramStore> store;      // opens and checks the tables
+    std::unique_ptr<tp5::EngramReader> engram;
     const uint8_t* embed = nullptr;
     Step* hst = nullptr;
     uint16_t* hemb = nullptr;
@@ -590,7 +592,7 @@ struct DeepseekV41Tp5::Impl {
     std::unique_ptr<Pre> pre;
     std::array<std::unique_ptr<Rec>, NC> ingest;
     void pre_alloc();
-    void pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, const std::function<bool()>& idle);
+    void pre_prepare(int set, const int32_t* tok, int pos0, int n, int end, bool first, const std::function<bool()>& idle);
     void pre_plan(int n);
     void pre_run(int set, int c, int end);
     bool prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort);
@@ -735,7 +737,8 @@ struct DeepseekV41Tp5::Impl {
         std::vector<const SafetensorsStore*> stores{&st, &est};
         std::vector<std::string> dirs{model_dir};
         for (const auto& d : opt.engram_dirs) dirs.push_back(d);
-        store = std::make_unique<DsEngramStore>(stores, dirs, std::vector<int>{1, 14}, std::vector<int64_t>{384006168, 384016682}, DsEngramFormat::Auto, 1u << 20, 12);
+        store = std::make_unique<DsEngramStore>(stores, dirs, std::vector<int>{1, 14}, std::vector<int64_t>{384006168, 384016682}, DsEngramFormat::Fp8, 1024, 1);
+        engram = std::make_unique<tp5::EngramReader>(*store);
     }
     std::string model_dir;
 
@@ -764,7 +767,7 @@ struct DeepseekV41Tp5::Impl {
         std::vector<int64_t> rows((size_t)n * 24);
         for (int li = 0; li < 2; ++li) {
             for (int t = 0; t < n; ++t) std::memcpy(&rows[(size_t)t * 24], &erows[((size_t)t * 2 + li) * 24], 24 * 8);
-            store->fetch(li, rows.data(), rows.size(), hcod[li], hsca[li], n);
+            engram->fetch(li, rows.data(), rows.size(), hcod[li], hsca[li]);
         }
     }
 };
@@ -824,7 +827,7 @@ std::string DeepseekV41Tp5::describe() const {
     for (const auto& c : m_->rt->cards) s += " " + std::to_string(c.allocated >> 20);
     return s;
 }
-std::string DeepseekV41Tp5::engram_stats() const { return std::to_string(m_->store->hits()) + " cached, " + std::to_string(m_->store->misses()) + " read"; }
+std::string DeepseekV41Tp5::engram_stats() const { return std::to_string(m_->engram->reads) + " rows read"; }
 bool DeepseekV41Tp5::prefill(const int32_t* tokens, int n, int pos0, int chunk, const std::function<bool()>& abort) {
     auto& m = *m_;
     if (n < 1 || pos0 < 0 || pos0 + n > m.opt.max_seq_len) throw std::runtime_error("tp5: bad prefill");
@@ -901,10 +904,8 @@ void DeepseekV41Tp5::print_prefill_times() const {
     for (int c = 0; c < NC; ++c) {
         const auto s = m_->pre->C[c].r->spans(true);
         if (c == 0 || c == 4) print_spans(s, "prefill, card " + std::to_string(c));
-        if (const char* f = std::getenv("TP5_SPANS"); f && c == 0) {      // every launch of one kernel: start and length in us
-            for (const auto& x : s) if (x.name == f) std::printf(" %.0f+%.0f", x.t0, x.t1 - x.t0);
-            std::printf("\n");
-        }
+        if (const char* f = std::getenv("TP5_SPANS"); f && c == 0)      // every launch: name, start, end in us
+            if (FILE* o = std::fopen(f, "w")) { for (const auto& x : s) std::fprintf(o, "%s %.1f %.1f\n", x.name.c_str(), x.t0, x.t1); std::fclose(o); }
     }
     std::printf("host: %.1f ms waiting for the routing, %.1f ms sorting it\n", m_->pre->t_wait * 1e3, m_->pre->t_route * 1e3);
     m_->pre->t_wait = m_->pre->t_route = 0;
