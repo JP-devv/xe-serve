@@ -10699,7 +10699,7 @@ static void print_usage() {
         "  --devices csv|all|auto        GPUs for --tp / --pp / --ep. all = choose from every visible supported GPU; auto = omit. A singleton selects\n"
         "                                one GPU without a parallel mode. A fixed parallel size picks the strongest matching cards; an explicit CSV keeps its\n"
         "                                order except under --pp auto, which may order stronger cards at the pipeline ends. `--devices all` alone means --pp auto.\n"
-        "  --tp 5                        DeepSeek-V4.1-Flash EXL3 on five 32 GB cards: every weight resident (docs/DSV41-TP5.md)\n"
+        "  --tp 5                        DeepSeek-V4.1-Flash EXL3 on five 32 GB cards, all layers in VRAM, text only (docs/DSV41-TP5.md)\n"
         "  --tp N                        Qwen4 MoE tensor parallelism on 1, 2 or 4 matched GPUs (P2P when all peers are reachable, else Host USM;\n"
         "                                XE_TP_NO_P2P=1 forces the relay). TP4 runs the generic N-rank peer-store / ascending-rank-sum core for\n"
         "                                decode, verify, prefill and multi-slot serve; --dflash, --loop, --solospec, --suffix-draft, --tp-ratio,\n"

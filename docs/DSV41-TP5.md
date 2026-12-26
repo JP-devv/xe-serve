@@ -1,11 +1,14 @@
 # DeepSeek-V4.1-Flash on five Arc Pro B70 (`--tp 5`)
 
-`--tp 5` keeps every weight of the EXL3 2.25 bpw checkpoint on five B70 cards. Only the Engram tables stay on the SSD.
+`--tp 5` keeps all 40 layers, the output head and the DSpark layers of the EXL3 2.25 bpw checkpoint on five B70 cards. Outside
+the VRAM are the Engram tables (SSD), the token embedding table (1.23 GiB) and DSpark's small one (63 MiB); the last two are
+looked up in the mapped checkpoint file, 10 KB a token. The vision tower is not loaded: this engine is text only.
 All cards work on every token together (tensor parallel), so one stream gets the speed of the whole box.
 
 ## Run it
 
 ```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 ./build/xe-serve --serve --model <exl3 dir> --engram-dir <dir with the Engram shards> \
     --tp 5 --devices all --max-seq 131072 --port 8000
@@ -14,6 +17,9 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 * Loading takes about 50 s. One request runs at a time.
 * DSpark drafting is on by default (`--dspark 0` turns it off and frees its memory).
 * `--max-seq` up to 196608 fits next to DSpark. That leaves about 80 MiB free on cards 0-3, so nothing else can use them.
+* A prompt longer than `--max-seq` gets a 400 error; an answer that reaches it ends with `length`.
+* On the test host a GPU process that exits while `nvtop` reads its fdinfo can hang the xe driver, and the host with it. A
+  preloaded library that calls `prctl(PR_SET_DUMPABLE, 0)` keeps `nvtop` away from the server.
 * Peer access between all five cards is required (resizable BAR, one PCIe switch or root complex).
 
 ## Measured (five B70, PCIe 4.0 switch, i7-13700K, stock clocks)
@@ -29,13 +35,16 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 | Prompt, 8k / 4k / 2k tokens, rows from the SSD | 4460 / 3710 / 2660 tok/s |
 | Prompt, 8k / 4k / 2k tokens, rows in RAM | 4920 / 4340 / 3470 tok/s |
 
+Over HTTP, prompts reach 5000 tok/s from about 17k tokens (13k: 4960, 17.7k: 5020, 19.7k: 5090, 21.9k: 5240).
+
 Short prompts are slower per token because the last 2,400 or so rows of every prompt have to go through all 40 layers. The
 rows before them stop at layer 20, which is exact: later layers only keep a window of 128 rows.
 
 Quality was compared with the pipeline engine (`--pp`) of this repository on the same checkpoint: the mean negative
 log-likelihood of 255 prompt tokens is 0.842 against 0.839 (the top token agrees on 247 of 256 rows), and 47 of 48 greedy
 tokens agree when both follow the same text. This is a small sample, not a benchmark suite.
-Three facts hidden in 20k, 112k and 184k token prompts were all found.
+Three facts hidden in 20k, 112k and 184k token prompts were all found. Beyond 2k tokens there is no comparison with the
+pipeline engine, only such retrieval tests.
 
 ## Layout
 
