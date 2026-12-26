@@ -21,6 +21,9 @@ ONLY_STEMS=dsv41_tp5,dsv41_tp5_pre KERNEL_DEVS=bmg_g31 ./kernels/build_all.sh
 * The engine sets `ForcePreemptionMode=3` for the compute driver (unless the environment has it). The driver otherwise reserves
   184 MiB a card to save threads in the middle of a kernel.
 * A prompt longer than `--max-seq` gets a 400 error; an answer that reaches it ends with `length`.
+* A prompt whose kernels or transfers do not finish within seconds is started again from its first token, and the log says what
+  each card was waiting for. If a card does not come back the process ends with status 70, so run it under something that
+  restarts it (`Restart=on-failure`).
 * A GPU process that exits while `nvtop` reads its fdinfo can hang the xe driver and the machine (seen once, Linux 7.0). A
   preloaded library that calls `prctl(PR_SET_DUMPABLE, 0)` keeps `nvtop` away from the server.
 * Peer access between all five cards is required (resizable BAR, one PCIe switch or root complex).
@@ -129,6 +132,9 @@ pipeline engine, only such retrieval tests.
 
 ## Notes for whoever tunes this next
 
+* Test with every CPU core busy. One host thread drives each card, and a race between two of them (an expert list rewritten before
+  another thread had read it) showed once in ten million prompt tokens on an idle machine and within seconds on a loaded one.
+  `TP5_SOAK=<seconds>` of the test tool fills a context with prompts over and over and compares the logits of every pass bit by bit.
 * No kernel may spill. A kernel with scratch memory, run once, made the wide prompt kernels up to three times slower for the
   rest of the process.
 * "0 spills" is not enough. An array of accumulators that is indexed by a variable once lives in scratch memory, is written there

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,9 @@ public:
     // to an earlier position needs no other call. Logits stay readable until the next step.
     void step(const int32_t* tokens, int n, int pos0);
     // A prompt (or its continuation at pos0): fills the KV; the last token's logits are row last_rows() - 1 afterwards.
-    // Returns false when `abort` asked to stop between two chunks.
+    // Returns false when `abort` asked to stop between two chunks. PromptLost: something did not finish; the engine is in order again, but
+    // the next prefill must start at 0.
+    struct PromptLost : std::runtime_error { using std::runtime_error::runtime_error; };
     bool prefill(const int32_t* tokens, int n, int pos0, int chunk = 2048, const std::function<bool()>& abort = {});
     int last_rows() const;
     const float* logits(int card, int row) const;        // [kVocabSlice] of tokens card * kVocabSlice + i

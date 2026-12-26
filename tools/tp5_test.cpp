@@ -46,12 +46,39 @@ int main(int argc, char** argv) {
     o.dspark = getenv("TP5_NODSPARK") == nullptr;
     o.keys8 = getenv("TP5_FP4") == nullptr;
     DeepseekV41Tp5 m(argv[1], o);
+    if (const char* so = getenv("TP5_SOAK")) {      // <seconds>: a context filled by prompts of random lengths, over and over; each pass must give the logits of the first
+        const int cap = getenv("TP5_SEQ") ? atoi(getenv("TP5_SEQ")) : 8192, most = getenv("TP5_MOST") ? atoi(getenv("TP5_MOST")) : 6000;
+        const auto a = std::chrono::steady_clock::now();
+        auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
+        std::vector<uint64_t> first;
+        std::vector<float> lg(DeepseekV41Tp5::kVocab);
+        long rows_ = 0, prompts = 0, other = 0, lost = 0;
+        for (int pass = 0; secs() < atoi(so); ++pass) {
+            std::srand(1);
+            size_t k = 0;
+            for (int pos = 0; secs() < atoi(so); ++k) {
+                const int n = 40 + std::rand() % most, from = std::rand() % ((int)tok.size() - n - 16);
+                if (pos + n + 8 > cap) break;
+                try { m.prefill(tok.data() + from, n, pos, 2048); }
+                catch (const DeepseekV41Tp5::PromptLost& e) { printf("lost at %d + %d: %s\n", pos, n, e.what()), ++lost; break; }
+                uint64_t h = 14695981039346656037ull;
+                m.logits_row(m.last_rows() - 1, lg.data());
+                for (float v : lg) { uint32_t u; std::memcpy(&u, &v, 4); h = (h ^ u) * 1099511628211ull; }
+                if (!pass) first.push_back(h);
+                else if (k < first.size() && first[k] != h) ++other, printf("pass %d, prompt %zu at %d + %d: other logits\n", pass, k, pos, n);
+                rows_ += n, ++prompts, pos += n;
+            }
+            printf("soak: pass %d, %ld prompts, %ld rows, %.0f s, %ld with other logits, %ld lost\n", pass, prompts, rows_, secs(), other, lost), fflush(stdout);
+        }
+        return 0;
+    }
     if (const char* lg = getenv("TP5_LONG")) {      // no reference: rate of a long prompt and the nll of its last 256 tokens, prompt path against 8-row steps
         const int N = std::min(atoi(lg), (int)tok.size()), k = 256, p0 = N - k;
         const char* pc = getenv("TP5_PREFILL");
         for (int rep = 0; rep < (getenv("TP5_REPS") ? atoi(getenv("TP5_REPS")) : 2); ++rep) {
             const auto a = std::chrono::steady_clock::now();
-            m.prefill(tok.data(), p0, 0, pc ? atoi(pc) : 2048);
+            try { m.prefill(tok.data(), p0, 0, pc ? atoi(pc) : 2048); }
+            catch (const DeepseekV41Tp5::PromptLost& e) { printf("lost: %s\n", e.what()), fflush(stdout), --rep; continue; }
             const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
             printf("prefill: %d tokens in %.1f ms, %.0f tok/s\n", p0, t * 1e3, p0 / t);
             if (o.timed_prefill) m.print_prefill_times();

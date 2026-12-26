@@ -46,7 +46,13 @@ public:
     const std::vector<int32_t>& last_row_argmax() const { return am_; }
 
     int prefill_from(const std::vector<int32_t>& prompt, int start, int chunk, std::vector<float>* logits, bool, std::function<bool()> abort, bool skip_output) {
-        if (!e_.prefill(prompt.data() + start, (int)prompt.size() - start, start, chunk > 0 ? chunk : 2048, abort)) return -1;
+        const int n = (int)prompt.size(), size = chunk > 0 ? chunk : 2048;
+        try {
+            if (!e_.prefill(prompt.data() + start, n - start, start, size, abort)) return -1;
+        } catch (const DeepseekV41Tp5::PromptLost& e) {
+            std::fprintf(stderr, "[tp5] %s. The prompt starts again from its first token.\n", e.what());
+            if (!e_.prefill(prompt.data(), n, 0, size, abort)) return -1;
+        }
         if (skip_output) return 0;
         const int row = e_.last_rows() - 1;
         if (logits) logits->resize((size_t)cfg_.vocab), e_.logits_row(row, logits->data());

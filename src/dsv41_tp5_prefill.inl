@@ -42,7 +42,9 @@ struct DeepseekV41Tp5::Impl::Pre {
     } hs[2];
     int* oi;
     float* ow;
-    uint8_t* lists;                       // PreChunk[MAXC], int2 pair[MAXP], float pw[MAXP], then at / list of the batches
+    // PreChunk[MAXC], int2 pair[MAXP], float pw[MAXP], then at / list of the batches: of the layer being planned. Even and odd layers have
+    // memory of their own, for a card may still copy a layer's lists while the next one's are begun.
+    uint8_t *lists, *lists_of[2];
     size_t lists_cap = 0, lists_used = 0;
     static constexpr int YP = 8192;       // pairs whose outputs fit in m.y: then they are added to the rows' sums
     static constexpr size_t kPair = MAXC * sizeof(PreChunk), kPw = kPair + MAXP * 8, kAt = kPw + MAXP * 4;
@@ -56,6 +58,7 @@ struct DeepseekV41Tp5::Impl::Pre {
     static constexpr size_t kAttW = (size_t)94 << 20;             // all of a layer's attention weights, unpacked
     size_t att_rows = 0;                  // latents that fit in the attention's scratch memory
     size_t score_bytes = 0;
+    static constexpr size_t kGateBox = (size_t)4 * PR * 256;
     static constexpr size_t kShPair = 576, kShPw = kShPair + (PR + 64) * 8, kShId = kShPw + (PR + 64) * 4, kShl = kShId + (PR + 1) * 4;
     // events of the card sums: [layer, then the draft layers' context][attention, experts][slice][phase][card]
     enum { PACKED, SENT, ADDED, BACK, PHASES };
@@ -67,7 +70,9 @@ struct DeepseekV41Tp5::Impl::Pre {
     static constexpr int kSumEv = (NL + 1) * 2 * SL * PHASES * NC, kListEv = 8, kEv = kSumEv + NL * ROUTED + NL * NC * kListEv;
     ze_event_handle_t& routed(int l, int step) { return ev[kSumEv + l * ROUTED + step]; }
     ze_event_handle_t& listed(int l, int card, int i) { return ev[kSumEv + NL * ROUTED + (l * NC + card) * kListEv + i]; }      // 0..3 early, 4..6 the rest, 7: applied
-    std::atomic<int> plan_ready{0};
+    std::atomic<int> plan_ready{0};       // 2 l + 1, 2 l + 2: items, batches, accs, nc and np hold the early, the whole plan of layer l
+    std::atomic<int> taken{NC};           // cards that have read it: card 0 makes the next one only when all have
+    std::array<std::atomic<int>, NC> where{};      // the layer that a card's thread is at
     std::atomic<bool> failed{false};
     double t_route = 0, t_wait = 0;
 };
@@ -78,7 +83,8 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
     auto& p = *pre;
     constexpr size_t R = P::PR;
     p.lists_cap = P::kAt + (size_t)P::MAXB * (R + 1) * 4 + (size_t)P::MAXP * 4;
-    p.lists = (uint8_t*)rt->host(p.lists_cap);
+    for (auto& b : p.lists_of) b = (uint8_t*)rt->host(p.lists_cap);
+    p.lists = p.lists_of[0];
     p.oi = (int*)rt->host(R * 8 * 4), p.ow = (float*)rt->host(R * 8 * 4);
     p.ev = rt->shared_events(P::kEv, opt.timed_prefill);
     for (auto& s : p.hs) {
@@ -109,7 +115,7 @@ void DeepseekV41Tp5::Impl::pre_alloc() {
             m.o = (char*)m.qi + R * 4096 * 2, m.wa = m.qi, m.lat = d(R * HD * 2), m.score = m.A;
             m.keep = d(R * 2048 * 4), m.topk = d(R * 512 * 4), m.lin = d((R + 128) * 1024);
         }
-        const size_t rb = R * 40 * 256, gb = (size_t)4 * R * 256;
+        const size_t rb = R * 40 * 256, gb = P::kGateBox;
         m.inbox = rt->mailbox(c, (size_t)NC * P::IN5 * H * 2), m.sbuf = d(rb), m.p2p = rt->copy_list(c);
         for (auto& b : m.rbuf) b = rt->mailbox(c, rb);
         m.gatebox = rt->mailbox(c, gb);
@@ -470,6 +476,23 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     // Work of one slice beside the kernels of the next: the two steps of its sum and, after an attention, the routing of its rows.
     // The slice's kernels have places for it; a sum takes the ones where its rows should have arrived, for the launches behind
     // them wait too.
+    // What every queue and every sum of layers l - 1 and l has reached, for the log: names the step that something waits for in vain.
+    auto report = [&](int l) {
+        auto open = [](ze_result_t x) { return x == ZE_RESULT_SUCCESS ? "idle" : "busy"; };
+        std::string o = "[tp5] stuck at layer " + std::to_string(l) + " of rows " + std::to_string(pos0) + " + " + std::to_string(n) + ", Engram rows " + std::to_string(s.ready.load() - 1) + " of 2\n";
+        for (int q = 0; q < NC; ++q)
+            o += "[tp5]   card " + std::to_string(q) + ": host at layer " + std::to_string(p.where[q].load()) + ", kernels " + open(zeCommandListHostSynchronize(p.C[q].r->list(), 0)) + ", sums " +
+                 open(zeCommandListHostSynchronize(p.C[q].p2p, 0)) + ", uploads " + open(zeCommandListHostSynchronize(rt->cards[q].blt, 0)) + "\n";
+        for (int z : {std::max(l - 1, 0), l, NL})
+            for (int k = 0; k < 2; ++k)
+                for (int i = 0; i < SL; ++i) {
+                    std::string x;
+                    for (int ph = 0; ph < P::PHASES; ++ph, x += ' ')
+                        for (int q = 0; q < NC; ++q) x += zeEventQueryStatus(p.at(z, k, i, ph, q)) == ZE_RESULT_SUCCESS ? '1' : '.';
+                    if (x.find('1') != std::string::npos) o += "[tp5]   layer " + std::to_string(z) + (k ? " experts" : " attention") + " slice " + std::to_string(i) + ", packed sent added back: " + x + "\n";
+                }
+        std::fputs(o.c_str(), stderr);
+    };
     Sum late{};
     int s_early = -1;                                        // the slice before the last
     int late_step = 0;                                       // 0: nothing, 1: sent, 2: added, 3: applied, 4: scored
@@ -543,6 +566,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
     for (int l = 0; l < opt.layers; ++l) {
         auto& y = L[l][c];
         const int fk = s.fk[l], ff = s.ff[l], nf = n - ff, ra = ratio_of(l), li = engram_of(l);
+        p.where[c] = l;
         if (kv_src(l)) src = y.src;
         if (fk == n && !nf && !kv_src(l)) break;
         void* cs = ra ? cc : cm;
@@ -740,9 +764,9 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         };
         auto seen = [&](ze_event_handle_t e) {
             const auto t0 = std::chrono::steady_clock::now();
-            for (uint64_t spin = 0; zeEventQueryStatus(e) == ZE_RESULT_NOT_READY; ++spin) {
+            for (uint64_t spin = 1; zeEventQueryStatus(e) == ZE_RESULT_NOT_READY; ++spin) {
                 if (p.failed) throw std::runtime_error("tp5: another card failed");
-                if (spin > 200000000) throw std::runtime_error("tp5: the routing did not finish");
+                if (!(spin & 0xFFFF) && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) { report(l); throw std::runtime_error("tp5: the routing did not finish"); }
                 __builtin_ia32_pause();
             }
             p.t_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -753,6 +777,13 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             r.copy(off(m.lists, P::kPw + (size_t)np0 * 4), p.lists + P::kPw + (size_t)np0 * 4, (size_t)(p.np - np0) * 4, p.listed(l, c, ev + 2));
         };
         int nc_ = 0, np_ = nfront;
+        auto all_took = [&] {
+            while (p.taken.load(std::memory_order_acquire) < NC) {
+                if (p.failed) throw std::runtime_error("tp5: another card failed");
+                __builtin_ia32_pause();
+            }
+            p.taken.store(0, std::memory_order_relaxed);
+        };
         auto last_rows_step = [&] {                           // the last attention slice's rows: sum, then the routing
             if (late_step == 1) return add(late), void(late_step = 2);
             if (late_step == 2) {
@@ -767,17 +798,18 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
                 planned = 1;
                 if (c == 0) {
                     if (split) seen(p.routed(l, P::PICKED_EARLY));
+                    all_took();
                     const auto t0 = std::chrono::steady_clock::now();
+                    p.lists = p.lists_of[l & 1];
                     plan_early(nfront, ff - first, a1 - ff, split);
                     p.t_route += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                     p.plan_ready.store(l * 2 + 1, std::memory_order_release);
                 }
                 hold(1);
                 items = p.items, bs = p.batches;
-                if (bs.empty()) return;
-                upload(0, nfront, 0);
-                nc_ = p.nc, np_ = p.np;
-                r.await({p.listed(l, c, 0), p.listed(l, c, 1), p.listed(l, c, 2)});
+                if (!bs.empty()) upload(0, nfront, 0), nc_ = p.nc, np_ = p.np;
+                p.taken.fetch_add(1, std::memory_order_release);
+                if (!bs.empty()) r.await({p.listed(l, c, 0), p.listed(l, c, 1), p.listed(l, c, 2)});
                 return;
             }
             planned = 2;
@@ -785,6 +817,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             if (c == 0) {
                 seen(p.routed(l, P::PICKED));
                 if (*(volatile int*)err) throw std::runtime_error("tp5: card 0 waited in vain for card " + std::to_string(*(int*)err - 1));
+                all_took();
                 const auto t0 = std::chrono::steady_clock::now();
                 plan_rest(nf, a1 - ff, c2 - ff);
                 p.t_route += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -794,6 +827,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             items = p.items, bs = p.batches, accs = p.accs, mid = p.mid;
             upload(nc_, np_, 3);
             r.copy(off(m.lists, P::kAt), p.lists + P::kAt, p.lists_used - P::kAt, p.listed(l, c, 6));
+            p.taken.fetch_add(1, std::memory_order_release);
             r.await({p.listed(l, c, 3), p.listed(l, c, 4), p.listed(l, c, 5), p.listed(l, c, 6)});
         };
         auto known = [&](int i) { return i < (int)items.size(); };
@@ -902,9 +936,27 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
         r.barrier();
     }
     if (opt.layers <= 14) r.signal(m.idle);
-    r.drain();
+    p.where[c] = NL;
+    try { r.drain(); } catch (...) { report(NL - 1); throw; }
     if (opt.timed_prefill) r.read_times(true);
     if (*(volatile int*)err) throw std::runtime_error("tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(*(int*)err - 1));
+}
+
+// After a failed prompt: queues may still wait for events that will not come, and the queues of later prompts would wait behind them.
+// Signals them all, lets the queues run out and clears what the interrupted sums left behind. The windows of the KV are lost: the
+// next prompt has to start at 0. False: a card does not answer.
+bool DeepseekV41Tp5::Impl::recover() {
+    auto& p = *pre;
+    bool ok = true;
+    for (auto e : p.ev) ok = zeEventHostSignal(e) == ZE_RESULT_SUCCESS && ok;
+    for (auto& m : p.C) ok = zeEventHostSignal(m.idle) == ZE_RESULT_SUCCESS && ok;
+    for (int c = 0; c < NC; ++c)
+        for (auto q : {p.C[c].r->list(), p.C[c].p2p, rt->cards[c].blt}) ok = ok && zeCommandListHostSynchronize(q, 20000000000ull) == ZE_RESULT_SUCCESS;
+    if (!ok) return false;
+    for (auto e : p.ev) tp5::zck(zeEventHostReset(e), "event reset");
+    for (int c = 0; c < NC; ++c) rt->fill(c, p.C[c].gatebox, 0xFFFFFFFFu, Pre::kGateBox);
+    clear_boxes();
+    return true;
 }
 
 // Rows [pos0, pos0 + n) of the prompt into the KV, and the last one's logits as row 0 of a step.
@@ -954,7 +1006,7 @@ bool DeepseekV41Tp5::Impl::prefill(const int32_t* tok, int n, int pos0, int chun
     for (int i = 0; i < (int)cut.size() && !p.failed; ++i) {
         if (abort && abort()) { aborted = true; break; }
         auto& s = p.hs[i & 1];
-        p.plan_ready = 0;
+        p.plan_ready = 0, p.taken = NC;
         for (auto e : p.ev) tp5::zck(zeEventHostReset(e), "event reset");
         while (s.ready.load(std::memory_order_acquire) < 1 && !p.failed) std::this_thread::yield();
         if (p.failed) break;

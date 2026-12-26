@@ -162,6 +162,7 @@ struct DeepseekV41Tp5::Impl {
     std::array<Lin, NC> mproj;
     int last_S = 0;
     int cap = 0;
+    size_t box_bytes = 0;
 
     // ---- memory ----------------------------------------------------------------------------------------------------
     void* small(int c, size_t bytes) {        // 64-byte aligned pieces of 16 MiB blocks
@@ -489,7 +490,7 @@ struct DeepseekV41Tp5::Impl {
             for (int r = 0; r < SM; ++r) one[r * 32] = 1.0f;
             b.one = put_new(c, one, sizeof one);
             const size_t box = (size_t)3 * NC * SM * 40 * 256;
-            b.box = rt->mailbox(c, box);
+            b.box = rt->mailbox(c, box_bytes = box);
             rt->fill(c, b.box, 0xFFFFFFFFu, box);
             b.err = rt->host(64);
             b.rs = f(SM * 512), b.grp = zeros(c, sizeof(Grp)), b.A = zeros(c, (size_t)72 * 2 * H * 2), b.act = zeros(c, 72 * 512 * 2);
@@ -689,6 +690,7 @@ struct DeepseekV41Tp5::Impl {
     void plan_early(int front, int shift, int s0, bool any);
     void plan_rest(int n, int s0, int c2);
     void pre_run(int set, int c, int end);
+    bool recover();
     bool prefill(const int32_t* tok, int n, int pos0, int chunk, const std::function<bool()>& abort);
     void emb_send(Rec& r, int c, const void* tok, int rows, const std::array<void*, NC>& box) {
         const int n = emb0[c + 1] - emb0[c];
@@ -882,11 +884,32 @@ struct DeepseekV41Tp5::Impl {
             }
         }
     }
+    // A recording on every card. A kernel that waits in vain for another card's words gives up after a while: then the step, which writes the
+    // same places again, gets a second chance with clean mailboxes.
     void run(std::array<std::unique_ptr<Rec>, NC>& r) {
-        for (auto& x : r) x->submit();
-        for (auto& x : r) x->wait();
-        for (int c = 0; c < NC; ++c)
-            if (*(volatile int*)B[c].err) throw std::runtime_error("tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(*(int*)B[c].err - 1));
+        for (int tries = 0;; ++tries) {
+            try {
+                for (auto& x : r) x->submit();
+                for (auto& x : r) x->wait();
+            } catch (const std::exception& e) { the_end(e.what()); }
+            std::string bad;
+            for (int c = 0; c < NC; ++c)
+                if (const int o = *(volatile int*)B[c].err) bad = "tp5: card " + std::to_string(c) + " waited in vain for card " + std::to_string(o - 1);
+            if (bad.empty()) return;
+            clear_boxes();
+            if (tries) throw std::runtime_error(bad);
+            std::fprintf(stderr, "[tp5] %s. The step runs again.\n", bad.c_str());
+        }
+    }
+    void clear_boxes() {      // every queue is through
+        for (int c = 0; c < NC; ++c) {
+            rt->fill(c, B[c].box, 0xFFFFFFFFu, box_bytes), rt->fill(c, ebox[c], 0xFFFFFFFFu, emb_box());
+            *(volatile int*)B[c].err = 0;
+        }
+    }
+    [[noreturn]] static void the_end(const char* what) {      // nothing in this process can bring a card back
+        std::fprintf(stderr, "[tp5] %s, and the cards do not answer any more. The process ends.\n", what);
+        std::_Exit(70);
     }
     void fill_step(const int32_t* tok, int n, int pos0) {
         fill_rows(hst, tok, n, pos0);
@@ -962,7 +985,12 @@ bool DeepseekV41Tp5::prefill(const int32_t* tokens, int n, int pos0, int chunk, 
     // a chunk starts at an even position (pairs of the compressed KV); short leftovers go through the decode path
     if (pos0 & 1) step(tokens, 1, pos0), ++tokens, --n, ++pos0;
     if (n > 32) {
-        if (!m.prefill(tokens, n, pos0, chunk, abort)) return false;
+        try {
+            if (!m.prefill(tokens, n, pos0, chunk, abort)) return false;
+        } catch (const std::exception& e) {
+            if (m.recover()) throw PromptLost(e.what());
+            m.the_end(e.what());
+        }
         m.last_S = 1;
         return true;
     }

@@ -312,6 +312,7 @@ public:
         if (forget) ev_.clear(), names_.clear(), lent_.clear(), own_ = 0;      // (the pools stay: tests only)
     }
     int launches = 0;
+    ze_command_list_handle_t list() const { return cl_; }
 
 private:
     template <class T>
