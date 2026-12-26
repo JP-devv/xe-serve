@@ -789,7 +789,7 @@ kernel void tp5_latent(global const float* kv, const int Pk, global const float*
     float h = fmax(fabs(v.s0), fabs(v.s1));
     #pragma unroll
     for (int x = 1; x < 8; x <<= 1) h = fmax(h, sub_group_shuffle_xor(h, x));
-    const uint sb = f_to_e4m3(fmax(h, 6.0f * 0x1p-9f) / 6.0f);
+    const uint sb = min(f_to_e4m3(fmax(h, 6.0f * 0x1p-9f) / 6.0f), 71u);      // 3.75, a value of 22.5: e2m1_at's product ends at 4
     const float s = e4m3_to_f(sb);
     const size_t g = pos / ratio;
     kc[g * 256 + (d >> 1)] = (uchar)(f_to_e2m1(clamp(v.s0 / s, -6.0f, 6.0f)) | (f_to_e2m1(clamp(v.s1 / s, -6.0f, 6.0f)) << 4));
@@ -846,7 +846,7 @@ kernel void tp5_ixscore(global const ushort* q, global const float* w, global co
         ushort8 kv[8];      // [slot][key]
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float sc = e8m0_to_f(is[(size_t)(k0 + i) * 4 + (lane >> 2)]) * 0x1p126f;
+            const float sc = e8m0_to_f(is[(size_t)(k0 + i) * 4 + (lane >> 2)]) * 0x1p125f;      // half of every key: scores are only ranked, and a scale of 4 fits
             #pragma unroll
             for (int s = 0; s < 8; ++s) kv[s][i] = (ushort)(as_uint(e2m1_at(c[i], s, sc)) >> 16);
         }

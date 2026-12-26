@@ -45,7 +45,7 @@ inline uint f_to_e2m1(float v) {
     m = a > 2.5f ? 5u : m; m = a >= 3.5f ? 6u : m; m = a > 5.0f ? 7u : m;
     return m | ((as_uint(v) >> 31) << 3);
 }
-// nibble s of w as fp32 times sc126 (= scale * 2^126): e2m1 is a tiny float, so one shift + a multiply decode it
+// nibble s of w as fp32 times sc126 (= scale * 2^126, scale < 4): e2m1 is a tiny float, so one shift + a multiply decode it
 inline float e2m1_at(const uint w, const int s, const float sc126) {
     const uint t = w >> (4 * s);
     return as_float(((t & 7u) << 22) | ((t & 8u) << 28)) * sc126;

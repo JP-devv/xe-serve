@@ -120,19 +120,19 @@ kernel void tp5p_rot(global const ushort* xa, global const float* x2, global con
     const ushort8 wn = intel_sub_group_block_read_us8(nw + blk * 128);
     float8 v[2][8];                  // [gate, up][strip][pair]
     float16 q = 0.0f;                // lane sums: gate of pairs 0..7, up of pairs 0..7
+    // eight pairs share an expert (pre_plan pads its rows to eights)
+    global const Exp* ex = tab + pair[p_first + g8 * 8].y;
+    const float8 s0 = vec8(ex->vec, ex->nt, VEC_SUH1 + blk), s1 = vec8(ex->vec, ex->nt, VEC_SUH3 + blk);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int2 pe = pair[p_first + g8 * 8 + i];
+        const int row = pair[p_first + g8 * 8 + i].x;
         float t[2][8];
-        if (pe.x < 0) {
+        if (row < 0) {
             #pragma unroll
             for (int j = 0; j < 8; ++j) t[0][j] = t[1][j] = 0.0f;
         } else {
-            const float ri = row_rinv(x2, pe.x, eps);
-            const ushort8 x = intel_sub_group_block_read_us8(xa + (size_t)pe.x * HD + blk * 128);
-            const ulong vec = tab[pe.y].vec;
-            const int nt = tab[pe.y].nt;
-            const float8 s0 = vec8(vec, nt, VEC_SUH1 + blk), s1 = vec8(vec, nt, VEC_SUH3 + blk);
+            const float ri = row_rinv(x2, row, eps);
+            const ushort8 x = intel_sub_group_block_read_us8(xa + (size_t)row * HD + blk * 128);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float xn = bfr(bf2f(wn[j]) * (bf2f(x[j]) * ri));
@@ -585,7 +585,7 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
             const uchar2 sb = intel_sub_group_block_read_uc2(is + (size_t)(k0 + g * 8) * 4);      // four scales a key
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float sc = e8m0_to_f(sub_group_shuffle(i < 4 ? sb.s0 : sb.s1, (i & 3) * 4 + (lane >> 2))) * 0x1p126f;
+                const float sc = e8m0_to_f(sub_group_shuffle(i < 4 ? sb.s0 : sb.s1, (i & 3) * 4 + (lane >> 2))) * 0x1p125f;      // as tp5_ixscore
                 #pragma unroll
                 for (int s = 0; s < 8; ++s) kv[g][s][i] = (ushort)(as_uint(e2m1_at(c[i], s, sc)) >> 16);
             }
