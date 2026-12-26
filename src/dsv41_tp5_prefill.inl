@@ -10,7 +10,7 @@
 
 struct PreHdr { int pos0, S, pad[14]; };
 struct PreChunk { int e, m, p0, pad; };
-struct PreBatch { int c0, cn, p0, pn; };
+struct PreBatch { int c0, cw, cn, p0, pn; };                   // chunks [c0, c0 + cw) of up to 64 rows, [c0 + cw, c0 + cn) of up to 32
 struct PreAcc { int b0, b1, p0, p1; size_t at, list; };      // batches [b0, b1), pairs [p0, p1)
 
 struct DeepseekV41Tp5::Impl::Pre {
@@ -169,8 +169,9 @@ void DeepseekV41Tp5::Impl::pre_prepare(int set, const int32_t* tok, int pos0, in
     if (opt.timed_prefill) std::fprintf(stderr, "[tp5] rows %d..: prepared in %.1f ms\n", pos0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// Sorts the routing of rows [0, n) into decode chunks (one expert, up to 32 rows) and batches of at most PB pairs and CB chunks:
-// as many as tp5p_gu runs at once, a 65th would take as long as the 64.
+// Sorts the routing of rows [0, n) into decode chunks (one expert, up to 64 or 32 rows) and batches of at most PB pairs and CB
+// groups of tp5p_gu: as many as run at once, a 65th would take as long as the 64. A chunk of 64 rows takes the room of two. Experts
+// with more than 32 rows (a few dozen hold most of the pairs) go into the large ones, which decode a weight half as often a row.
 void DeepseekV41Tp5::Impl::pre_plan(int n) {
     using P = Pre;
     auto& p = *pre;
@@ -181,26 +182,35 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
     struct I2 { int x, y; };
     I2* pair = (I2*)(p.lists + P::kPair);
     float* pw = (float*)(p.lists + P::kPw);
-    std::array<int, E + 1> at{};
+    std::array<int, E + 1> at{}, turn{}, rest{};      // an expert's next pair; where its large chunks end and its last small one starts
     int np = 0, nc = 0;
     p.batches.clear();
-    PreBatch b{0, 0, 0, 0};
-    // Every expert's rows stay consecutive; `at` is its first pair (groups of 32, so padding only follows the last group).
-    for (int e = 0; e <= E; ++e) {
-        at[e] = np;
-        for (int left = cnt[e]; left > 0; left -= 32) {
-            const int m = std::min(left, 32), pad = (m + 7) & ~7;
-            if (np + pad - b.p0 > P::PB || nc - b.c0 == P::CB) {
-                b.cn = nc - b.c0, b.pn = np - b.p0;
-                p.batches.push_back(b);
-                b.c0 = nc, b.p0 = np;
-            }
-            ck[nc++] = {e, m, np, 0};
-            for (int i = m; i < pad; ++i) pair[np + i] = {-1, e}, pw[np + i] = 0.0f;
-            np += pad;
+    PreBatch b{};
+    auto add = [&](int e, int m, int groups) {
+        const int pad = (m + 7) & ~7;
+        if (np + pad - b.p0 > P::PB || b.cn + b.cw + groups > P::CB) {      // (cn counts every chunk once, cw the large ones again)
+            b.pn = np - b.p0;
+            p.batches.push_back(b);
+            b = {nc, 0, 0, np, 0};
         }
+        ck[nc++] = {e, m, np, 0};
+        ++b.cn, b.cw += groups - 1;
+        for (int i = m; i < pad; ++i) pair[np + i] = {-1, e}, pw[np + i] = 0.0f;
+        np += pad;
+    };
+    for (int e = E; e >= 0; --e) {
+        at[e] = np;
+        int left = cnt[e];
+        for (; left > 32; left -= 64) add(e, std::min(left, 64), 2);
+        turn[e] = left > 0 ? np : -1;
     }
-    b.cn = nc - b.c0, b.pn = np - b.p0;
+    for (int e = 0; e <= E; ++e)
+        if (turn[e] >= 0) {
+            if (at[e] == turn[e]) at[e] = np;        // no large chunk
+            rest[e] = np;
+            add(e, (cnt[e] - 1) % 64 + 1, 1);
+        }
+    b.pn = np - b.p0;
     p.batches.push_back(b);
     if (std::getenv("TP5_FILL")) {      // DEBUG
         int c64 = 0, n64 = 0, c96 = 0, n96 = 0, c128 = 0, n128 = 0, c256 = 0, n256 = 0, zero = 0;
@@ -208,12 +218,16 @@ void DeepseekV41Tp5::Impl::pre_plan(int n) {
         std::fprintf(stderr, "fill n %d chunks %d pairs %d batches %zu unused %d | >64: %d in %d >96: %d in %d >128: %d in %d >256: %d in %d\n", n, nc, np, p.batches.size(), zero, n64, c64, n96, c96, n128, c128, n256, c256);
     }
     if (nc > P::MAXC || np > P::MAXP || (int)p.batches.size() > P::MAXB) throw std::runtime_error("tp5: routing lists too long");
+    auto next = [&](int e) {
+        if (at[e] == turn[e]) at[e] = rest[e];
+        return at[e]++;
+    };
     for (int r = 0; r < n; ++r)
         for (int k = 0; k < TOPK; ++k) {
-            const int e = p.oi[r * TOPK + k], i = at[e]++;
+            const int e = p.oi[r * TOPK + k], i = next(e);
             pair[i] = {r, e}, pw[i] = p.ow[r * TOPK + k];
         }
-    for (int r = 0; r < n; ++r) pair[at[E] + r] = {r, E}, pw[at[E] + r] = 1.0f;
+    for (int r = 0; r < n; ++r) { const int i = next(E); pair[i] = {r, E}, pw[i] = 1.0f; }
     size_t o = P::kAt;
     p.accs.clear();
     for (int i = 0, e; i < (int)p.batches.size(); i = e) {
@@ -442,7 +456,15 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             if (i < nb_) r.run("tp5p_rot", 2, up8(p.batches[i].pn), 1, xf, x2f, y.nwf, off(m.lists, P::kPair), p.batches[i].p0, y.tab, A_[i & 1], asa_[i & 1], kNormEps);
         };
         auto gu = [&](int i) {
-            if (i < nb_) r.run("tp5p_gu", 1, (uint32_t)p.batches[i].cn, 1, m.lists, p.batches[i].c0, p.batches[i].p0, y.tab, A_[i & 1], asa_[i & 1], act_[i & 1], asm_[i & 1]);
+            if (i >= nb_) return;
+            const auto& b = p.batches[i];
+            if (b.cw) r.run("tp5p_gu64", 1, (uint32_t)b.cw, 1, m.lists, b.c0, b.p0, y.tab, A_[i & 1], asa_[i & 1], act_[i & 1], asm_[i & 1]);
+            if (b.cn > b.cw) r.run("tp5p_gu", 1, (uint32_t)(b.cn - b.cw), 1, m.lists, b.c0 + b.cw, b.p0, y.tab, A_[i & 1], asa_[i & 1], act_[i & 1], asm_[i & 1]);
+        };
+        auto down = [&](int i, void* out) {
+            const auto& b = p.batches[i];
+            if (b.cw) r.run("tp5p_down64", 40, (uint32_t)b.cw, 1, m.lists, b.c0, b.p0, off(m.lists, P::kPw), y.tab, act_[i & 1], asm_[i & 1], out);
+            if (b.cn > b.cw) r.run("tp5p_down", 40, (uint32_t)(b.cn - b.cw), 1, m.lists, b.c0 + b.cw, b.p0, off(m.lists, P::kPw), y.tab, act_[i & 1], asm_[i & 1], out);
         };
         rot(0);
         r.barrier();
@@ -452,7 +474,7 @@ void DeepseekV41Tp5::Impl::pre_run(int set, int c, int end) {
             for (int i = a.b0; i < a.b1; ++i) {
                 const auto& b = p.batches[i];
                 gu(i + 1);
-                r.run("tp5p_down", 40, (uint32_t)b.cn, 1, m.lists, b.c0, b.p0, off(m.lists, P::kPw), y.tab, act_[i & 1], asm_[i & 1], off(m.y, (size_t)(b.p0 - a.p0) * H * 2));
+                down(i, off(m.y, (size_t)(b.p0 - a.p0) * H * 2));
                 rot(i + 2);
                 r.barrier();
             }

@@ -11,9 +11,7 @@
 void __builtin_IB_lsc_prefetch_global_uint(const __global uint* p, int o, enum LSC_LDCC c);
 #define PF_LINE(P, ON) { if (ON) __builtin_IB_lsc_prefetch_global_uint((P), 0, (enum LSC_LDCC)4); }      // into L1 and L2
 
-#define MT 4                  // 8-row blocks per weight decode
 typedef struct { int pos0, S, pad[14]; } PreHdr;      // the head of dsv41_tp5.cl's Step
-#define MR (MT * 8)
 
 // one row's block of 128 rotated values into the staged layout
 inline void put_rot(global half* A8, const int row, const float* v) {      // A8: the row's 8-row block at this K block
@@ -27,7 +25,6 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
 // Expert tiles, 64 output columns (four strips) per thread: the staged inputs of 32 K are read once and stay in
 // registers for all four strips. acc[strip][t][r] = rows [8 t + r] . column strip `col0 / 16 + strip`.
 // ------------------------------------------------------------------------------------------------------------
-#define NS 4
 #define LO(R) exl3_sel_lo(R, sub_group_shuffle_xor(R, 8), ch)
 #define HI(R) exl3_sel_hi(R, sub_group_shuffle_xor(R, 8), ch)
 #define TF exl3_tile_f16_raw_from_v4
@@ -61,18 +58,17 @@ inline void put_rot(global half* A8, const int row, const float* v) {      // A8
     exl3_b10_build_t0(x.s0, r0, x.s1, r1, x.s2, r2, ch, &v0, &v1, &v2, &v3); B0 = TF(v0, v1, v2, v3, 15u, 10u, 5u, 0u); \
     exl3_b10_build_t1(x.s2, r2, x.s3, r3, x.s4, r4, ch, &v0, &v1, &v2, &v3); B1 = TF(v0, v1, v2, v3, 15u, 10u, 5u, 0u); }
 #define PAIR_b12(x, B0, B1) { B0 = exl3_b12_tile_f16_raw(x.s0, x.s1, x.s2, ch); B1 = exl3_b12_tile_f16_raw(x.s3, x.s4, x.s5, ch); }
-#define WIDE_A(P) \
-    ushort16 a[MTV]; \
-    _Pragma("unroll") \
-    for (int t = 0; t < MTV; ++t) a[t] = intel_sub_group_block_read_us16((global const ushort*)A + (size_t)t * stride + blk * 1024 + (P) * 256);
 #define WIDE_ROWS(R, ROW) \
     _Pragma("unroll") \
-    for (int y = 0; y < (R); ++y) { \
-        const uint4 q = intel_sub_group_block_read4(W + (size_t)((ROW) + y) * 128 + col0); \
-        w[0][y] = q.s0; w[1][y] = q.s1; w[2][y] = q.s2; w[3][y] = q.s3; }
+    for (int y = 0; y < (R); ++y) WIDE_W(W + (size_t)((ROW) + y) * 128 + col0)
+#define WIDE_A(P) ushort16 a[MTV]; \
+    _Pragma("unroll") \
+    for (int t = 0; t < MTV; ++t) a[t] = intel_sub_group_block_read_us16((global const ushort*)A + (size_t)t * stride + blk * 1024 + (P) * 256);
 #define WIDE_DP(S) \
     _Pragma("unroll") \
-    for (int t = 0; t < MTV; ++t) { acc[S][t] = DP(as_short8(a[t].lo), b0, acc[S][t]); acc[S][t] = DP(as_short8(a[t].hi), b1, acc[S][t]); }
+    for (int t = 0; t < MTV; ++t) acc[S][t] = DP(as_short8(a[t].lo), b0, acc[S][t]); \
+    _Pragma("unroll") \
+    for (int t = 0; t < MTV; ++t) acc[S][t] = DP(as_short8(a[t].hi), b1, acc[S][t]);
 // (the loops over a block's quarters stay rolled: eight bit widths unrolled are 670 KB of code, and instruction fetch then
 //  takes as long as the arithmetic)
 #define WIDE_HALF(BITS, R, DECQ) \
@@ -103,14 +99,6 @@ inline void NAME(global const uint* W, global const half* A, const size_t stride
 #define WIDE_CASES \
     WIDE_HALF(3, 3, HALF_b3) WIDE_PAIR(4, 2, PAIR_b4) WIDE_HALF(5, 5, HALF_b5) WIDE_PAIR(6, 3, PAIR_b6) \
     WIDE_HALF(7, 7, HALF_b7) WIDE_PAIR(8, 4, PAIR_b8) WIDE_PAIR(10, 5, PAIR_b10) WIDE_PAIR(12, 6, PAIR_b12)
-#define MTV 4
-DEF_WIDE(wide4, 4)
-#undef MTV
-#define MTV 2
-DEF_WIDE(wide2, 2)
-#undef MTV
-#define WIDE(W, A, STRIDE, NT8, BITS, NB, COL0, CH, ACC) \
-    if ((NT8) > 2) wide4(W, A, STRIDE, BITS, NB, COL0, CH, ACC); else wide2(W, A, STRIDE, BITS, NB, COL0, CH, ACC);
 // eight strips of a row from the two halves in SLM
 inline void gather8(local const half* h0, local const half* h1, float* v) {
     const ushort4 a = intel_sub_group_block_read_us4((local const ushort*)h0), b = intel_sub_group_block_read_us4((local const ushort*)h1);
@@ -118,7 +106,7 @@ inline void gather8(local const half* h0, local const half* h1, float* v) {
     v[4] = convert_float(as_half(b.s0)); v[5] = convert_float(as_half(b.s1)); v[6] = convert_float(as_half(b.s2)); v[7] = convert_float(as_half(b.s3));
 }
 // ------------------------------------------------------------------------------------------------------------
-// Experts. chunk[c]: expert, rows m <= 32, first pair p0 (a multiple of 8). pair[p]: row (-1: padding), expert; pw[p].
+// Experts. chunk[c]: expert, rows m <= 64, first pair p0 (a multiple of 8). pair[p]: row (-1: padding), expert; pw[p].
 // ------------------------------------------------------------------------------------------------------------
 typedef struct { int e, m, p0, pad; } Chunk;
 
@@ -182,108 +170,21 @@ kernel void tp5p_rot(global const ushort* xa, global const float* x2, global con
     }
 }
 
-// Gate and up of (tile, chunk), SwiGLU, and the staged input of the down projection:
-// Act[p / 8][tile][pair][half][p & 7][16], act_sum[p][tile]. Grid (4, chunks).
-WGS(256) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_gu(global const Chunk* chunk, const int c_first, const int p_first, global const Exp* tab, global const half* A,
-                    global const float* asum, global half* Act, global float* act_sum) {
-    // the group sits on one core: its 16 threads (4 tiles x gate / up x 2 halves) share the staged inputs through the L1
-    const Chunk ck = chunk[c_first + get_group_id(1)];
-    const int sgi = get_sub_group_id(), tile = sgi >> 2, sg0 = sgi & 3, p0 = ck.p0 - p_first, m = ck.m;
-    global const Exp* x = tab + ck.e;
-    const int nt = x->nt, bits = x->b13;
-    const int lane = get_sub_group_local_id(), ch = lane >> 3, up = sg0 >> 1, hf = sg0 & 1;
-    const int nt8 = (m + 7) >> 3;
-    // The strips of a tile meet in local memory, eight rows at a time: local memory is taken from the L1, and two groups of
-    // 64 KB on a core left so little of it that they ran slower than one after the other.
-    local half part_[4][2][2][8][4][16];
-    local half (*part)[2][8][4][16] = part_[tile];
-    float8 acc[NS][MT];
-    if (tile < nt) {
-        #pragma unroll
-        for (int i = 0; i < NS; ++i)
-            #pragma unroll
-            for (int t = 0; t < MT; ++t) acc[i][t] = 0.0f;
-        global const uint* W = (global const uint*)x->w13 + (size_t)(tile * 2 + up) * (size_t)(NCH * 2 * bits * 128);
-        WIDE(W, A + ((size_t)(p0 >> 3) * 2 + up) * (8 * HD), 16 * HD, nt8, bits, NCH, hf * 64, ch, acc)
-    }
-    for (int t = 0; t < nt8; ++t) {
-        if (t) barrier(CLK_LOCAL_MEM_FENCE);
-        if (tile < nt)
-        for (int r = t * 8; r < min(m, t * 8 + 8); ++r) {
-            const float d = (asum[(p0 + r) * 4 + up * 2] + asum[(p0 + r) * 4 + up * 2 + 1]) * EXL3_D_MUL1_F32;
-            ushort4 o;
-            #pragma unroll
-            for (int i = 0; i < NS; ++i) { float v = fma(acc[i][r >> 3][r & 7], EXL3_C_MUL1_F32, d); fwht16v(&v, lane); o[i] = as_ushort(tohalf(v)); }
-            intel_sub_group_block_write_us4((local ushort*)&part[up][hf][r & 7][0][0], o);
-        }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (tile < nt)
-    for (int sg = t * 8 + sg0; sg < min(m, t * 8 + 8); sg += 4) {
-    float s[2][8];
-    #pragma unroll
-    for (int q = 0; q < 2; ++q) { gather8(&part[q][0][sg & 7][0][0], &part[q][1][sg & 7][0][0], s[q]); fwht8s(s[q]); }
-    const float8 h1 = vec8(x->vec, nt, VEC_TILES + tile), h3 = vec8(x->vec, nt, VEC_TILES + nt + tile), h2 = vec8(x->vec, nt, VEC_TILES + 2 * nt + tile);
-    float a[8], q = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        a[j] = silu_f(fmin(s[0][j] * h1[j], 10.0f)) * clamp(s[1][j] * h3[j], -10.0f, 10.0f) * h2[j];
-        fwht16v(&a[j], lane);
-    }
-    fwht8s(a);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) { a[j] = convert_float(tohalf(a[j])); q += a[j]; }
-    const int p = p0 + sg;
-    put_rot(Act + (size_t)(p >> 3) * 4096 + tile * 1024, p, a);
-    q = sub_group_reduce_add(q);
-    if (lane == 0) act_sum[p * 4 + tile] = q;
-    }
-    }
-}
-
-// Down projection of (out tile, chunk), weighted: y[p][H] fp16. Grid (40, chunks).
-WGS(32) __attribute__((intel_reqd_sub_group_size(16)))
-kernel void tp5p_down(global const Chunk* chunk, const int c_first, const int p_first, global const float* pw, global const Exp* tab,
-                      global const half* Act, global const float* act_sum, global half* y) {
-    const Chunk ck = chunk[c_first + get_group_id(1)];
-    const int tile = get_group_id(0), p0 = ck.p0 - p_first, m = ck.m;
-    global const Exp* x = tab + ck.e;
-    const int nt = x->nt, bits = x->b2;
-    const int hf = get_sub_group_id(), lane = get_sub_group_local_id(), ch = lane >> 3, nt8 = (m + 7) >> 3;
-    local half part[2][8][4][16];
-    float8 acc[NS][MT];
-    {
-        #pragma unroll
-        for (int i = 0; i < NS; ++i)
-            #pragma unroll
-            for (int t = 0; t < MT; ++t) acc[i][t] = 0.0f;
-        global const uint* W = (global const uint*)x->w2 + (size_t)tile * (size_t)(nt * 2 * bits * 128);
-        WIDE(W, Act + (size_t)(p0 >> 3) * 4096, 4096, nt8, bits, nt, hf * 64, ch, acc)
-    }
-    const float8 sv = vec8(x->vec, nt, VEC_SVH2 + tile);
-    for (int t = 0; t < nt8; ++t) {
-        if (t) barrier(CLK_LOCAL_MEM_FENCE);
-        for (int r = t * 8; r < min(m, t * 8 + 8); ++r) {
-            global const float* q = act_sum + (p0 + r) * 4;
-            const float d = (q[0] + q[1] + q[2] + (nt > 3 ? q[3] : 0.0f)) * EXL3_D_MUL1_F32;
-            ushort4 o;
-            #pragma unroll
-            for (int i = 0; i < NS; ++i) { float v = fma(acc[i][r >> 3][r & 7], EXL3_C_MUL1_F32, d); fwht16v(&v, lane); o[i] = as_ushort(tohalf(v)); }
-            intel_sub_group_block_write_us4((local ushort*)&part[hf][r & 7][0][0], o);
-        }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int r = t * 8 + hf; r < min(m, t * 8 + 8); r += 2) {
-        float v[8];
-        gather8(&part[0][r & 7][0][0], &part[1][r & 7][0][0], v);
-        fwht8s(v);
-        const float w = pw[ck.p0 + r];
-        ushort8 o;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) o[j] = as_ushort(tohalf(v[j] * sv[j] * w));
-        intel_sub_group_block_write_us8((global ushort*)y + (size_t)(p0 + r) * HD + tile * 128, o);
-    }
-    }
-}
+// two chunk sizes: up to 32 rows (halves of a tile a thread) and up to 64 (quarters)
+#define EX(N) N
+#define NS 4
+#define MT 4
+#define EX_PART 2
+#define WIDE_W(P) { const uint4 q = intel_sub_group_block_read4(P); w[0][y] = q.s0; w[1][y] = q.s1; w[2][y] = q.s2; w[3][y] = q.s3; }
+#include "dsv41_tp5_exp.clh"
+#undef WIDE_W
+#define EX(N) N##64
+#define NS 2
+#define MT 8
+#define EX_PART 6
+#define WIDE_W(P) { const uint2 q = intel_sub_group_block_read2(P); w[0][y] = q.s0; w[1][y] = q.s1; }
+#include "dsv41_tp5_exp.clh"
+#undef WIDE_W
 
 // Adds a batch's pairs to the rows' partial sums: row r owns list[at[r] .. at[r + 1]). Grid (5 * rows), local 128.
 WGS(128) __attribute__((intel_reqd_sub_group_size(16)))
@@ -445,14 +346,16 @@ kernel void tp5p_gemm(global const uint* W, global const half* svh, global const
         }
     }
     const float8 sv = on ? convert_float8(as_half8(intel_sub_group_block_read_us8((global const ushort*)svh + tile * 128))) : (float8)0.0f;
-    for (int t = 0; t < nt8; ++t) {
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) if (t < nt8) {      // unrolled: a variable index would put the accumulators into scratch memory
     if (t) barrier(CLK_LOCAL_MEM_FENCE);
-    if (on)
-    for (int r = t * 8; r < min(m, t * 8 + 8); ++r) {
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (!on || t * 8 + r >= m) continue;
         ushort4 o;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) { float v = acc[r >> 3][i][r & 7]; fwht16v(&v, lane); o[i] = as_ushort(tohalf(v)); }
-        intel_sub_group_block_write_us4((local ushort*)&part[hf][r & 7][0][0], o);
+        for (int i = 0; i < 4; ++i) { float v = acc[t][i][r]; fwht16v(&v, lane); o[i] = as_ushort(tohalf(v)); }
+        intel_sub_group_block_write_us4((local ushort*)&part[hf][r][0][0], o);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (on)
@@ -674,12 +577,6 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
     q += (size_t)(first + r0) * 4096; w += (size_t)(first + r0) * 512; out += (size_t)r0 * cap;
     const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), G = get_num_groups(0);
     const int nmax = (pos0 + S) / ratio;
-    ushort2 wh[8];                        // the 32 head weights of a row
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const uint2 a = r < S ? intel_sub_group_block_read2((global const uint*)(w + (size_t)r * 512)) : (uint2)0;
-        wh[r] = (ushort2)(f2bf(as_float(a.s0) * wscale), f2bf(as_float(a.s1) * wscale));
-    }
     for (int k0 = get_group_id(0) * 256 + sg * 32; k0 < nmax; k0 += G * 256) {
         ushort8 kv[4][8];      // [8 keys][slot][key]
         #pragma unroll
@@ -695,6 +592,8 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
         }
         __attribute__((opencl_unroll_hint(1)))
         for (int r = 0; r < S; ++r) {
+            const uint2 hw = intel_sub_group_block_read2((global const uint*)(w + (size_t)r * 512));      // the row's 32 head weights
+            const ushort2 wh = (ushort2)(f2bf(as_float(hw.s0) * wscale), f2bf(as_float(hw.s1) * wscale));
             float8 tot[4];
             #pragma unroll
             for (int g = 0; g < 4; ++g) tot[g] = 0.0f;
@@ -711,7 +610,7 @@ kernel void tp5p_ixscore(global const ushort* q, global const float* w, global c
                     for (int g = 0; g < 4; ++g) acc[g] = DPB(as_short8(kv[g][s]), b, acc[g]);
                 }
                 // the weighted sum over the heads (lanes): a product with one column, which every lane gets
-                const ushort ww = hh ? wh[r].s1 : wh[r].s0;
+                const ushort ww = hh ? wh.s1 : wh.s0;
                 int8 wb;
                 #pragma unroll
                 for (int d = 0; d < 8; ++d) wb[d] = as_int((ushort2)(sub_group_broadcast(ww, 2 * d), sub_group_broadcast(ww, 2 * d + 1)));
